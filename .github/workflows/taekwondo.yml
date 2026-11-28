@@ -1,0 +1,44 @@
+# Workflow "Agente Taekwondo" - versione 1 (solo prova, sessione 1)
+# Va creato su GitHub con "Add file -> Create new file", scrivendo come nome:
+#   .github/workflows/taekwondo.yml
+name: Agente Taekwondo
+
+on:
+  workflow_dispatch:          # parte solo a mano: Actions -> Agente Taekwondo -> Run workflow
+    inputs:
+      data_inizio:
+        description: "Prima data da leggere (AAAA-MM-GG)"
+        default: "2025-01-01"
+      solo_gara:
+        description: "Facoltativo: legge solo le gare il cui indirizzo contiene questo testo (es. roma-2026)"
+        default: ""
+      dettagli:
+        description: "Quante pagine di dettaglio aprire come campione"
+        default: "20"
+
+jobs:
+  prova:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Installa il necessario
+        run: pip install -r requirements.txt
+      - name: Legge il sito World Taekwondo (non scrive su Notion)
+        env:
+          DATA_INIZIO: ${{ inputs.data_inizio }}
+          SOLO_GARA: ${{ inputs.solo_gara }}
+          DETTAGLI: ${{ inputs.dettagli }}
+        run: python -u scrape_taekwondo.py
+      - name: Conserva rapporto e CSV (scaricabili da "Artifacts")
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rapporto-taekwondo
+          path: |
+            rapporto_taekwondo.txt
+            prova_taekwondo.csv
+          if-no-files-found: ignore
