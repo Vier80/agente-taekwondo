@@ -1,6 +1,6 @@
-# Workflow "Agente Taekwondo" - versione 2 (28/11/2026, sessione 2)
-# Va creato (o sostituito) su GitHub con "Add file -> Create new file", nome:
-#   .github/workflows/taekwondo.yml
+# Workflow "Agente Taekwondo" - versione 3 (28/11/2026, sessione 2)
+# Si modifica su GitHub aprendo .github/workflows/taekwondo.yml con la matita ✏️
+# (oppure "Add file -> Create new file", nome: .github/workflows/taekwondo.yml)
 name: Agente Taekwondo
 
 on:
@@ -12,7 +12,7 @@ on:
         options: ["true", "false"]
         default: "true"
       solo_gara:
-        description: "Facoltativo: legge solo le gare il cui indirizzo contiene questo testo (es. roma-2026)"
+        description: "Facoltativo: solo le gare il cui indirizzo contiene questo testo (es. roma-2026)"
         default: ""
       data_inizio:
         description: "Prima data da leggere (AAAA-MM-GG)"
@@ -22,6 +22,11 @@ on:
         type: choice
         options: ["true", "false"]
         default: "true"
+      salva_pagine:
+        description: "Diagnosi: salva le prime 25 pagine scaricate negli Artifacts?"
+        type: choice
+        options: ["true", "false"]
+        default: "false"
 
 jobs:
   agente:
@@ -42,8 +47,9 @@ jobs:
           SOLO_GARA: ${{ inputs.solo_gara }}
           DATA_INIZIO: ${{ inputs.data_inizio }}
           DETTAGLI: ${{ inputs.dettagli || 'true' }}
+          SALVA_PAGINE: ${{ inputs.salva_pagine || 'false' }}
         run: python -u scrape_taekwondo.py
-      - name: Conserva rapporto e CSV (scaricabili da "Artifacts")
+      - name: Conserva rapporto, CSV e pagine salvate (scaricabili da "Artifacts")
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -51,4 +57,5 @@ jobs:
           path: |
             rapporto_taekwondo.txt
             prova_taekwondo.csv
+            pagine/
           if-no-files-found: ignore
