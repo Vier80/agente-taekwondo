@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Agente Taekwondo – risultati World Taekwondo -> Notion (scheda 61)
 
-Versione 0.2 (28/11/2026, sessione 2)
+Versione 0.3 (28/11/2026, sessione 2)
 -------------------------------------
 Legge dal sito ufficiale dei risultati di World Taekwondo
     https://results.worldtaekwondo.org/competitions
@@ -9,7 +9,15 @@ Legge dal sito ufficiale dei risultati di World Taekwondo
 gli incontri delle gare SENIOR di combattimento dal 1/1/2025 e li scrive nel database Notion
 "🦵 Agente Taekwondo", UNA RIGA PER INCONTRO, con il vincitore sempre come Player 1.
 
-Novità rispetto alla 0.1
+Novità della 0.3 (dopo la prova su GitHub con "gare 0")
+  - Date dell'elenco lette in più formati (anche "Nov 28 - 29, 2026"): se il sito le scrive in un
+    altro modo, la 0.2 scartava tutte le gare senza dirlo.
+  - Diagnosi nel rapporto: dimensione dell'elenco ricevuto, righe di gara trovate e, se nessuna gara
+    viene scelta, le prime 10 gare con data, livello e link ai risultati.
+  - SALVA_PAGINE=true: salva le prime 25 pagine scaricate (cartella pagine/ negli Artifacts),
+    così Claude può vedere esattamente cosa riceve GitHub.
+
+Novità della 0.2 rispetto alla 0.1
   - Controllo delle pagine scaricate: se una pagina arriva tagliata (manca la fine "</html>")
     viene riscaricata. Nella prova su GitHub la pagina di Roma era arrivata incompleta
     (201 incontri invece di 238) senza che Python segnalasse errori.
@@ -58,6 +66,10 @@ SITO = "https://results.worldtaekwondo.org"
 DATA_INIZIO = os.getenv("DATA_INIZIO", "").strip() or "2025-01-01"
 SOLO_GARA = os.getenv("SOLO_GARA", "").strip().lower()
 DETTAGLI = os.getenv("DETTAGLI", "true").strip().lower() != "false"
+# Diagnosi: salva nella cartella "pagine" le prime pagine scaricate così come arrivano a GitHub
+# (finiscono negli Artifacts del workflow, per controllarle con Claude).
+SALVA_PAGINE = os.getenv("SALVA_PAGINE", "false").strip().lower() == "true"
+MAX_PAGINE_SALVATE = 25
 PAUSA = 1.0                          # secondi tra una richiesta e l'altra al sito WT
 PAUSA_NOTION = 0.35                  # secondi tra una scrittura e l'altra su Notion
 # Il primo caricamento (circa 28.000 righe) dura più di un lancio: lo script si ferma da solo
@@ -151,6 +163,19 @@ def minuti():
 _sessione = requests.Session()
 _sessione.headers.update(INTESTAZIONI)
 richieste = Counter()                  # ok, incomplete (pagine tagliate e riscaricate), errori
+_salvate = []
+
+
+def salva_pagina(url, testo_pagina, nota=""):
+    """Con SALVA_PAGINE=true conserva la pagina in pagine/NN_nome.html (massimo 25 pagine)."""
+    if not SALVA_PAGINE or len(_salvate) >= MAX_PAGINE_SALVATE:
+        return
+    cartella = CARTELLA / "pagine"
+    cartella.mkdir(exist_ok=True)
+    nome = re.sub(r"[^a-z0-9]+", "_", url.lower().split("worldtaekwondo.org")[-1]).strip("_")[:80] or "home"
+    file = cartella / f"{len(_salvate) + 1:02d}_{nome}{nota}.html"
+    file.write_text(testo_pagina, encoding="utf-8")
+    _salvate.append(file.name)
 
 
 def scarica(url):
@@ -165,7 +190,9 @@ def scarica(url):
             if r.status_code == 404:
                 return None
             r.raise_for_status()
-            if "</html>" not in r.text[-3000:].lower():
+            completa = "</html>" in r.text[-3000:].lower()
+            salva_pagina(url, r.text, "" if completa else "_TAGLIATA")
+            if not completa:
                 richieste["incomplete"] += 1
                 log(f"    pagina arrivata tagliata ({len(r.text)} caratteri), la riscarico: {url}")
                 time.sleep(5 + 5 * tentativo)
@@ -183,25 +210,33 @@ def scarica(url):
 
 
 def leggi_date(testo):
-    """Trasforma '28 - 29 Nov 2026', '27 Nov 2026', '30 Nov - 2 Dec 2026' in (inizio, fine)."""
+    """Trasforma le date dell'elenco in (inizio, fine). Accetta più formati:
+    '28 - 29 Nov 2026', '27 Nov 2026', '30 Nov - 2 Dec 2026', '28 Dec 2025 - 3 Jan 2026'
+    e anche quelli all'americana 'Nov 28 - 29, 2026', 'Nov 30 - Dec 2, 2026', '2026-11-28'.
+    """
     t = re.sub(r"\s+", " ", testo).strip()
-    anno = re.search(r"(\d{4})\s*$", t)
-    if not anno:
+    iso = re.findall(r"(\d{4})-(\d{2})-(\d{2})", t)
+    if iso:                                   # formato AAAA-MM-GG
+        try:
+            d = [date(int(a), int(m), int(g)) for a, m, g in iso]
+            return d[0], d[-1]
+        except ValueError:
+            return None, None
+    anni = re.findall(r"\b(\d{4})\b", t)
+    if not anni:
         return None, None
-    anno = int(anno.group(1))
-    pezzi = re.findall(r"(\d{1,2})(?:\s+([A-Za-z]{3}))?", t[:t.rfind(str(anno))])
-    giorni = [(int(g), MESI.get(m.lower()) if m else None) for g, m in pezzi]
-    if not giorni:
+    anno = int(anni[-1])                       # l'anno scritto per ultimo è quello della fine
+    senza_anni = re.sub(r"\b\d{4}\b", " ", t)
+    giorni = [int(g) for g in re.findall(r"\b(\d{1,2})\b", senza_anni)]
+    mesi = [MESI[m.lower()[:3]] for m in re.findall(r"[A-Za-z]{3,}", senza_anni) if m.lower()[:3] in MESI]
+    if not giorni or not mesi:
         return None, None
-    mese_fine = next((m for _, m in reversed(giorni) if m), None)
-    g1, m1 = giorni[0]
-    g2, m2 = giorni[-1]
-    m1 = m1 or mese_fine
-    m2 = m2 or mese_fine
+    g1, g2 = giorni[0], giorni[-1]
+    m1, m2 = mesi[0], mesi[-1]                 # un solo mese: vale per tutti e due i giorni
     try:
         inizio = date(anno, m1, g1)
         fine = date(anno, m2, g2)
-    except (TypeError, ValueError):
+    except ValueError:
         return None, None
     if fine < inizio:        # gara a cavallo di fine anno: l'anno scritto è quello della fine
         inizio = date(anno - 1, m1, g1)
@@ -236,6 +271,9 @@ def elenco_gare():
     if html is None:
         sys.exit("ERRORE: l'elenco delle gare non è leggibile: il sito non risponde ai server di GitHub.")
     soup = BeautifulSoup(html, "html.parser")
+    log(f"Elenco gare ricevuto: {len(html)} caratteri · righe di gara (grp-): "
+        f"{len(soup.select('tr[class*=grp-]'))} · titolo pagina: "
+        f"'{pulisci(soup.title.get_text()) if soup.title else '(nessuno)'}'")
     gare = []
     for riga in soup.select("tr[class*='grp-']"):
         tipo = next((c[4:] for c in riga.get("class", []) if c.startswith("grp-")), "")
@@ -464,6 +502,16 @@ def esegui():
             continue
         scelte.append((g, liv))
     log(f"Gare da leggere: {len(scelte)} · scartate: {dict(scartate) or 'nessuna'}\n")
+    if not scelte:
+        # Diagnosi: mostro cosa è arrivato davvero dall'elenco del sito
+        recenti = [g for g in gare if g["inizio"] and g["inizio"] >= limite]
+        log("ATTENZIONE: nessuna gara da leggere. Diagnosi dell'elenco ricevuto:")
+        log(f"  gare con data dal {limite:%d/%m/%Y}: {len(recenti)} · gare senza data leggibile: "
+            f"{sum(1 for g in gare if not g['inizio'])} · filtro SOLO_GARA: '{SOLO_GARA or '(vuoto)'}'")
+        for g in (recenti or gare)[:10]:
+            log(f"  · tipo={g['tipo']} inizio={g['inizio']} nome='{g['nome'][:60]}' "
+                f"slug='{g['slug']}' risultati={'sì' if g['url'] else 'NO'} "
+                f"livello={livello_di(g['tipo'], g['nome'])}")
 
     uscita, cat_scartate, anomali = [], Counter(), []
     controlli, per_livello = [], defaultdict(lambda: [0, 0])
@@ -557,6 +605,8 @@ def chiudi(uscita, cat_scartate, anomali, controlli, per_livello, scritte, error
             f"({i['NOC 2']}) {i['Score']} {i['Round']}")
     log(f"\nRichieste al sito riuscite: {richieste['ok']} · pagine arrivate tagliate e riscaricate: "
         f"{richieste['incomplete']} · fallite: {richieste['errori']}")
+    if _salvate:
+        log(f"Pagine salvate per la diagnosi (cartella pagine/ negli Artifacts): {len(_salvate)}")
     if DRY_RUN:
         log("\nPROVA terminata: nessuna scrittura su Notion. File: prova_taekwondo.csv, rapporto_taekwondo.txt.")
     else:
@@ -568,7 +618,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--da-file", help="pagina 'Match results' salvata da analizzare (collaudo senza rete)")
     args = ap.parse_args()
-    log(f"Agente Taekwondo 0.2 · {'SOLO PROVA (non scrive su Notion)' if DRY_RUN else 'SCRITTURA su Notion'}"
+    log(f"Agente Taekwondo 0.3 · {'SOLO PROVA (non scrive su Notion)' if DRY_RUN else 'SCRITTURA su Notion'}"
         f" · {datetime.now():%d/%m/%Y %H:%M}")
     if args.da_file:
         finta = {"slug": "file", "nome": "file", "fine": None, "url": "file"}
