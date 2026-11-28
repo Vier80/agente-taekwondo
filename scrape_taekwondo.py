@@ -1,24 +1,43 @@
-"""Agente Taekwondo risultati - versione 0.1 (SOLO PROVA, sessione 1)
+#!/usr/bin/env python3
+"""Agente Taekwondo – risultati World Taekwondo -> Notion (scheda 61)
 
+Versione 0.2 (28/11/2026, sessione 2)
+-------------------------------------
 Legge dal sito ufficiale dei risultati di World Taekwondo
     https://results.worldtaekwondo.org/competitions
 (è il sito che la pagina "RECORD & STATS" di worldtaekwondo.org mostra dentro un riquadro)
-tutti gli incontri delle gare dal 1/1/2025 in poi e prepara un rapporto.
+gli incontri delle gare SENIOR di combattimento dal 1/1/2025 e li scrive nel database Notion
+"🦵 Agente Taekwondo", UNA RIGA PER INCONTRO, con il vincitore sempre come Player 1.
 
-In questa versione NON scrive nulla su Notion: serve solo a verificare
-- che il sito risponda ai server di GitHub (il sito del ranking, simplycompete, li blocca);
-- quante gare e quanti incontri ci sono, divisi per livello;
-- quali turni e quali tipi di decisione (PTF, WDR, DSQ, ...) compaiono.
+Novità rispetto alla 0.1
+  - Controllo delle pagine scaricate: se una pagina arriva tagliata (manca la fine "</html>")
+    viene riscaricata. Nella prova su GitHub la pagina di Roma era arrivata incompleta
+    (201 incontri invece di 238) senza che Python segnalasse errori.
+  - Controllo dei conteggi: righe nella pagina contro righe lette; differenze nel rapporto.
+  - Scrittura su Notion (solo righe nuove: nessuna modifica, nessuna cancellazione).
+  - Per le gare principali apre anche la pagina di ogni incontro: punti dei round e codici WT.
 
-File prodotti:
-    rapporto_taekwondo.txt   riepilogo leggibile
-    prova_taekwondo.csv      tutti gli incontri trovati (punto e virgola, si apre con Excel)
+Regole (scheda 61 §4 e §7, decise il 28/11/2026)
+  - tutte le gare senior (Open compresi), escluse para, junior, cadetti, U21, club, universitari,
+    militari, poomsae;
+  - solo le 18 categorie senior; gli incontri a tavolino (WDR, DSQ, DQB) si scrivono con la
+    loro Decisione (l'ELO li escluderà); gli incontri "anomali" del sito si scartano;
+  - Data = ultimo giorno della gara (il sito non dà la data del singolo incontro).
 
-Variabili (tutte facoltative):
-    DATA_INIZIO   prima data da leggere, formato AAAA-MM-GG (predefinita 2025-01-01)
-    SOLO_GARA     legge solo le gare il cui indirizzo contiene questo testo (per le prove)
-    DETTAGLI      quanti incontri aprire nella pagina di dettaglio, come campione (predefinito 20)
+Variabili (Secrets del repository): NOTION_TOKEN, NOTION_DATABASE_ID.
+DRY_RUN=true (predefinito) = solo prova: legge Notion se può, NON scrive, e salva
+prova_taekwondo.csv e rapporto_taekwondo.txt.
+Altre variabili facoltative: DATA_INIZIO (AAAA-MM-GG), SOLO_GARA (pezzo dell'indirizzo della gara),
+DETTAGLI (true/false: pagine dei singoli incontri per le gare principali), TEMPO_MAX_MINUTI.
+
+Uso
+---
+  DRY_RUN=true  python scrape_taekwondo.py                          prova
+  DRY_RUN=false python scrape_taekwondo.py                          scrittura su Notion
+  SOLO_GARA=roma-2026 python scrape_taekwondo.py                    una sola gara
+  python scrape_taekwondo.py --da-file pagina.html                  analizza una pagina salvata (collaudo)
 """
+import argparse
 import csv
 import os
 import re
@@ -26,29 +45,48 @@ import sys
 import time
 from collections import Counter, defaultdict
 from datetime import date, datetime
+from pathlib import Path
 
 import requests
 from bs4 import BeautifulSoup
 
-# ------------------------------------------------------------------ impostazioni
-SITO = "https://results.worldtaekwondo.org"
-DATA_INIZIO = os.getenv("DATA_INIZIO", "2025-01-01").strip() or "2025-01-01"
-SOLO_GARA = os.getenv("SOLO_GARA", "").strip().lower()
-DETTAGLI = int(os.getenv("DETTAGLI", "20") or 0)
-PAUSA = 1.0                     # secondi di pausa tra una richiesta e l'altra (cortesia verso il sito)
+CARTELLA = Path(__file__).resolve().parent
+AVVIO = time.monotonic()
 
-HEADERS = {
+# ====================================================================== IMPOSTAZIONI
+SITO = "https://results.worldtaekwondo.org"
+DATA_INIZIO = os.getenv("DATA_INIZIO", "").strip() or "2025-01-01"
+SOLO_GARA = os.getenv("SOLO_GARA", "").strip().lower()
+DETTAGLI = os.getenv("DETTAGLI", "true").strip().lower() != "false"
+PAUSA = 1.0                          # secondi tra una richiesta e l'altra al sito WT
+PAUSA_NOTION = 0.35                  # secondi tra una scrittura e l'altra su Notion
+# Il primo caricamento (circa 28.000 righe) dura più di un lancio: lo script si ferma da solo
+# prima del limite di GitHub e il lancio successivo riprende da dove era arrivato.
+TEMPO_MAX_MINUTI = float(os.getenv("TEMPO_MAX_MINUTI", "").strip() or 330)
+
+NOTION_TOKEN = os.getenv("NOTION_TOKEN", "").strip()
+_grezzo = os.getenv("NOTION_DATABASE_ID", "").strip().replace("-", "")
+_trovato = re.search(r"[0-9a-fA-F]{32}", _grezzo)
+DATABASE_ID = _trovato.group(0) if _trovato else _grezzo
+DRY_RUN = os.getenv("DRY_RUN", "true").strip().lower() != "false"
+
+INTESTAZIONI = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                   "(KHTML, like Gecko) Chrome/130.0 Safari/537.36",
     "Accept": "text/html,application/xhtml+xml",
     "Accept-Language": "en",
+}
+NOTION_HEADERS = {
+    "Authorization": f"Bearer {NOTION_TOKEN}",
+    "Notion-Version": "2022-06-28",            # stessa versione degli agenti scherma e shooting
+    "Content-Type": "application/json",
 }
 
 # Tipo di gara come lo scrive il sito (classe "grp-..." della riga nell'elenco)
 TIPI_SITO = {"og": "Giochi Olimpici", "wc": "Campionati del Mondo", "gp": "Grand Prix",
              "gpc": "Grand Prix Challenge", "gs": "Grand Slam", "rec": "Riconosciuta"}
 
-# Gare da scartare sempre: non sono senior "kyorugi" (combattimento)
+# Gare da scartare sempre: non sono senior di combattimento
 ESCLUSE = re.compile(r"para|junior|cadet|under[ -]?21|u-?21|youth|poomsae|club|university|"
                      r"universiade|fisu|military|cism|beach|veteran|master", re.I)
 
@@ -62,55 +100,86 @@ LIVELLI_RICONOSCIUTE = [
     (re.compile(r"open|cup|trophy", re.I), "Open"),
 ]
 
+# Gare per cui si apre anche la pagina di ogni incontro (punti dei round e codici WT).
+# Gli Open e le President's Cup sono troppi (circa 23.000 incontri): solo i nomi.
+LIVELLI_DETTAGLIO = {"Giochi Olimpici", "Campionati del Mondo", "Grand Prix Final", "Grand Prix",
+                     "Grand Slam", "Grand Prix Challenge", "Campionati continentali", "Giochi multisport"}
+
 # Nomi dei turni (stessa convenzione dell'agente scherma, scheda 10 §5.5)
 TURNI = {"F": "Finale", "SF": "Semifinale", "QF": "Quarti di finale",
          "BMC": "Finale 3° posto", "BRZ": "Finale 3° posto"}
 
-# Categorie olimpiche (LA28 usa le stesse 8 di Parigi 2024)
+# Categorie olimpiche (LA28 usa le stesse 8 di Parigi 2024) e categorie senior
 OLIMPICHE = {"Men -58kg", "Men -68kg", "Men -80kg", "Men +80kg",
              "Women -49kg", "Women -57kg", "Women -67kg", "Women +67kg"}
-
-# Categorie senior di World Taekwondo: le 16 dei Mondiali più le 2 olimpiche più pesanti.
-# Alcuni Open (es. China Open 2025) mettono nella stessa gara anche cadetti e junior
-# ("Boys", "Girls", "Men -48kg"...): quegli incontri vengono scartati e contati nel rapporto.
-# Attenzione: -63 kg e -68 kg uomini esistono anche tra i junior [DA VERIFICARE nelle gare miste].
+# Le 16 dei Mondiali più le 2 olimpiche più pesanti. Alcuni Open (es. China Open 2025) mettono
+# nella stessa gara anche cadetti e junior ("Boys", "Girls", "Men -48kg"...): quegli incontri
+# vengono scartati. -63 e -68 kg uomini esistono anche tra i junior [DA VERIFICARE nelle gare miste].
 CATEGORIE_SENIOR = OLIMPICHE | {
     "Men -54kg", "Men -63kg", "Men -74kg", "Men -87kg", "Men +87kg",
     "Women -46kg", "Women -53kg", "Women -62kg", "Women -73kg", "Women +73kg"}
 
-# Decisioni: PTF = punti, RSC = l'arbitro ferma l'incontro, PTG = distacco di punti,
-# SUP = superiorità, WDR = ritiro, DSQ/DQB = squalifica. Le ultime tre sono "a tavolino"
-# [DA DECIDERE] se scriverle in Notion e se usarle nell'ELO (nel judo NO, regola 14 del README).
+# Decisioni: PTF punti, RSC l'arbitro ferma l'incontro, PTG distacco, SUP superiorità,
+# WDR ritiro, DSQ/DQB squalifica. Le ultime tre sono "a tavolino": si scrivono, l'ELO le escluderà.
 DECISIONI_A_TAVOLINO = {"WDR", "DSQ", "DQB"}
+
+# Nomi ESATTI delle colonne del db "🦵 Agente Taekwondo" (creato da Claude il 28/11/2026, scheda 61 §6)
+COLONNE = {
+    "titolo": "Incontro", "p1": "Player 1", "noc1": "NOC 1", "id1": "ID WT 1",
+    "p2": "Player 2", "noc2": "NOC 2", "id2": "ID WT 2", "gender": "Gender", "categoria": "Categoria",
+    "score": "Score", "round": "Round", "decisione": "Decisione", "turno": "Turno", "torneo": "Torneo",
+    "livello": "Livello", "data": "Data", "fonte": "Fonte", "uid": "ID univoco",
+}
 
 MESI = {m: i for i, m in enumerate(
     ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], 1)}
 
+_righe_log = []
 
-# ------------------------------------------------------------------ lettura del sito
-sessione = requests.Session()
-sessione.headers.update(HEADERS)
-richieste = {"ok": 0, "errori": 0}
+
+def log(testo=""):
+    """Stampa a video e conserva la riga per rapporto_taekwondo.txt."""
+    print(testo, flush=True)
+    _righe_log.append(str(testo))
+
+
+def minuti():
+    return (time.monotonic() - AVVIO) / 60
+
+
+# ====================================================================== SITO WORLD TAEKWONDO
+_sessione = requests.Session()
+_sessione.headers.update(INTESTAZIONI)
+richieste = Counter()                  # ok, incomplete (pagine tagliate e riscaricate), errori
 
 
 def scarica(url):
-    """Scarica una pagina; fino a 3 tentativi con pausa crescente. Restituisce il testo o None."""
-    for tentativo in range(3):
+    """Scarica una pagina del sito; riprova fino a 4 volte. None se 404 o se non arriva intera.
+
+    Una pagina è "intera" se contiene la chiusura </html>: se la connessione si interrompe a metà,
+    requests restituisce il pezzo arrivato SENZA dare errore (è quello che è successo a Roma).
+    """
+    for tentativo in range(4):
         try:
-            r = sessione.get(url, timeout=40)
+            r = _sessione.get(url, timeout=60)
             if r.status_code == 404:
                 return None
             r.raise_for_status()
+            if "</html>" not in r.text[-3000:].lower():
+                richieste["incomplete"] += 1
+                log(f"    pagina arrivata tagliata ({len(r.text)} caratteri), la riscarico: {url}")
+                time.sleep(5 + 5 * tentativo)
+                continue
             richieste["ok"] += 1
             return r.text
         except requests.RequestException as e:
-            if tentativo == 2:
-                richieste["errori"] += 1
-                print(f"  ERRORE su {url}: {e}")
-                return None
-            time.sleep(3 + tentativo * 3)
+            if tentativo == 3:
+                log(f"    ERRORE su {url}: {e}")
+            time.sleep(3 + 3 * tentativo)
         finally:
             time.sleep(PAUSA)
+    richieste["errori"] += 1
+    return None
 
 
 def leggi_date(testo):
@@ -153,11 +222,19 @@ def livello_di(tipo, nome):
     return "Altra riconosciuta"
 
 
+def pulisci(testo_):
+    return re.sub(r"\s+", " ", (testo_ or "").replace("\xa0", " ")).strip()
+
+
+def testo_cella(cella):
+    return pulisci(cella.get_text(" "))
+
+
 def elenco_gare():
     """Tutte le gare dell'elenco del sito, con date, tipo e link ai risultati."""
     html = scarica(f"{SITO}/competitions")
     if html is None:
-        sys.exit("ERRORE: l'elenco delle gare non è leggibile: il sito non risponde.")
+        sys.exit("ERRORE: l'elenco delle gare non è leggibile: il sito non risponde ai server di GitHub.")
     soup = BeautifulSoup(html, "html.parser")
     gare = []
     for riga in soup.select("tr[class*='grp-']"):
@@ -167,47 +244,44 @@ def elenco_gare():
             continue
         img = riga.find("img")
         nome = (img.get("alt") if img else "") or ""
-        if not nome:
-            nome = re.sub(r"\s+", " ", celle[2].get_text(" ")).strip() if len(celle) > 2 else ""
+        if not nome and len(celle) > 2:
+            nome = testo_cella(celle[2])
         inizio, fine = leggi_date(celle[0].get_text(" "))
         link = next((a["href"] for a in riga.find_all("a", href=True)
                      if re.search(r"/competitions/[^/]+/results$", a["href"])), None)
         live = next((a["href"] for a in riga.find_all("a", href=True)
                      if a["href"].endswith("/live")), None)
-        gare.append({"tipo": tipo, "nome": nome.strip(), "inizio": inizio, "fine": fine,
-                     "url": link, "live": live,
-                     "slug": (link or live or "").rstrip("/").split("/")[-2] if (link or live) else ""})
+        indirizzo = link or live or ""
+        gare.append({"tipo": tipo, "nome": pulisci(nome), "inizio": inizio, "fine": fine,
+                     "url": link, "slug": indirizzo.rstrip("/").split("/")[-2] if indirizzo else ""})
     return gare
 
 
-def testo(cella):
-    return re.sub(r"\s+", " ", cella.get_text(" ")).strip()
+def leggi_incontri(html, gara, livello):
+    """Legge la pagina 'Match results' di una gara: un elemento per incontro.
 
-
-def leggi_incontri(gara, livello):
-    """Legge la pagina 'Match results' di una gara: un elemento per incontro."""
-    html = scarica(gara["url"])
-    if html is None:
-        return [], "pagina dei risultati non leggibile"
+    Restituisce (incontri, righe_nella_pagina): il secondo numero serve per il controllo.
+    """
+    righe_grezze = html.count('class="rowlink')
     # Nel codice del sito, dopo la bandiera del primo atleta, c'è un "</div>" di troppo:
     # i browser lo ignorano, ma il lettore di Python chiuderebbe la riga a metà. Lo tolgo.
     html = re.sub(r"(<span>[^<]{2,4}</span>)\s*</div>", r"\1", html)
     soup = BeautifulSoup(html, "html.parser")
     incontri, turno, categoria = [], "", ""
+    fine = gara["fine"].isoformat() if gara["fine"] else ""
     for riga in soup.select("tr.rowlink"):
         c = riga.find_all("td")
         if len(c) < 8:
             continue
         # turno e categoria sono scritti solo sulla prima riga di ogni gruppo: li "trascino" sotto
-        turno = testo(c[0]) or turno
-        categoria = testo(c[1]) or categoria
-        noc_a, nome_a, nome_b, noc_b = testo(c[2]), testo(c[3]), testo(c[6]), testo(c[7])
+        turno = testo_cella(c[0]) or turno
+        categoria = testo_cella(c[1]) or categoria
+        noc_a, nome_a, nome_b, noc_b = testo_cella(c[2]), testo_cella(c[3]), testo_cella(c[6]), testo_cella(c[7])
         vince_a = "winner" in (c[3].get("class") or [])
         vince_b = "winner" in (c[6].get("class") or [])
-        numeri = [testo(s) for s in c[4].find_all("span")]
+        numeri = [testo_cella(s) for s in c[4].find_all("span")]
         if len(numeri) < 2:
-            numeri = (re.findall(r"\d+", testo(c[4])) + ["", ""])[:2]
-        decisione = testo(c[5])
+            numeri = (re.findall(r"\d+", testo_cella(c[4])) + ["", ""])[:2]
         uuid = re.search(r"/results/([0-9a-f-]{36})", riga.get("onclick", ""))
         uuid = uuid.group(1) if uuid else ""
         if not (vince_a or vince_b):
@@ -217,150 +291,307 @@ def leggi_incontri(gara, livello):
         else:
             esito = "ok"
         # il vincitore va sempre come Player 1 (come nella scherma)
-        if vince_b and not vince_a:
+        invertito = vince_b and not vince_a
+        if invertito:
             p1, n1, p2, n2, s1, s2 = nome_b, noc_b, nome_a, noc_a, numeri[1], numeri[0]
         else:
             p1, n1, p2, n2, s1, s2 = nome_a, noc_a, nome_b, noc_b, numeri[0], numeri[1]
         genere = "Men" if categoria.startswith("Men") else "Women" if categoria.startswith("Women") else ""
         dim = re.fullmatch(r"R(\d+)", turno)
         incontri.append({
-            "id": f"{gara['slug']}|{uuid}",
-            "torneo": gara["nome"], "livello": livello,
-            "data_inizio": gara["inizio"].isoformat() if gara["inizio"] else "",
-            "data_fine": gara["fine"].isoformat() if gara["fine"] else "",
-            "categoria": categoria, "olimpica": "sì" if categoria in OLIMPICHE else "no",
-            "gender": genere, "codice_turno": turno,
-            "turno": TURNI.get(turno) or (f"Tabellone da {dim.group(1)}" if dim else turno),
-            "player1": p1, "noc1": n1, "player2": p2, "noc2": n2,
-            "score": f"{s1}-{s2}", "decisione": decisione, "esito": esito,
-            "fonte": f"{gara['url']}/{uuid}" if uuid else gara["url"],
+            "ID univoco": f"{gara['slug']}|{uuid}",
+            "Torneo": gara["nome"], "Livello": livello, "Data": fine,
+            "Categoria": categoria, "Olimpica": "sì" if categoria in OLIMPICHE else "no",
+            "Gender": genere, "Codice turno": turno,
+            "Turno": TURNI.get(turno) or (f"Tabellone da {dim.group(1)}" if dim else turno),
+            "Player 1": p1, "NOC 1": n1, "ID WT 1": "", "Player 2": p2, "NOC 2": n2, "ID WT 2": "",
+            "Score": f"{s1}-{s2}", "Round": "", "Decisione": testo_cella(c[5]), "Esito": esito,
+            "Fonte": f"{gara['url']}/{uuid}" if uuid else gara["url"], "_invertito": invertito,
         })
-    return incontri, ""
+    return incontri, righe_grezze
 
 
-def leggi_dettaglio(url):
-    """Pagina di un incontro: punti di ogni round e codici profilo WT dei due atleti."""
-    html = scarica(url)
-    if html is None:
-        return None
+def leggi_dettaglio(html):
+    """Pagina di un incontro: punti di ogni round e codici profilo WT, nell'ordine del sito
+    (prima l'atleta di sinistra, poi quello di destra)."""
     soup = BeautifulSoup(html, "html.parser")
-    rounds = [" ".join(testo(td) for td in tr.find_all("td"))
-              for tr in soup.select("tr.match-detail-round-score")]
+    rounds = []
+    for tr in soup.select("tr.match-detail-round-score"):
+        td = [testo_cella(x) for x in tr.find_all("td")]
+        if len(td) >= 3:
+            rounds.append((td[0], td[1], td[2]))       # (punti sinistra, R1, punti destra)
     profili = [a["href"].rstrip("/").split("/")[-1] for a in soup.select("a.btn-profile[href]")]
-    titolo = soup.select_one("h2.table-title")
-    return {"titolo": testo(titolo) if titolo else "", "rounds": rounds, "profili": profili}
+    return rounds, profili
 
 
-# ------------------------------------------------------------------ programma principale
-def main():
+def completa_con_dettaglio(inc):
+    """Aggiunge 'Round' (vincitore per primo) e 'ID WT 1/2' leggendo la pagina dell'incontro."""
+    html = scarica(inc["Fonte"])
+    if not html:
+        return False
+    rounds, profili = leggi_dettaglio(html)
+    inv = inc["_invertito"]
+    inc["Round"] = " · ".join(f"{d}-{s}" if inv else f"{s}-{d}" for s, _, d in rounds)
+    if len(profili) >= 2:
+        inc["ID WT 1"], inc["ID WT 2"] = (profili[1], profili[0]) if inv else (profili[0], profili[1])
+    return True
+
+
+# ====================================================================== NOTION
+def notion(metodo, percorso, **kwargs):
+    """Chiamata all'API di Notion; riprova se Notion è occupato (429) o in errore (5xx)."""
+    r = None
+    for tentativo in range(5):
+        r = requests.request(metodo, "https://api.notion.com/v1" + percorso,
+                             headers=NOTION_HEADERS, timeout=60, **kwargs)
+        if r.status_code == 429 or r.status_code >= 500:
+            time.sleep(float(r.headers.get("Retry-After", 2)) + tentativo)
+            continue
+        break
+    if r.status_code == 404:
+        raise RuntimeError("Notion non trova il database: aprilo, ••• → Connessioni, "
+                           "aggiungi la connessione «Agente Squash».")
+    if not r.ok:
+        raise RuntimeError(f"Notion ha risposto {r.status_code}: {r.text[:400]}")
+    return r.json()
+
+
+def controlla_colonne():
+    """Si ferma se nel database manca una colonna con il nome esatto della scheda 61."""
+    props = notion("GET", f"/databases/{DATABASE_ID}")["properties"]
+    mancanti = [c for c in COLONNE.values() if c not in props]
+    if mancanti:
+        sys.exit("ERRORE: nel database non trovo le colonne: " + ", ".join(mancanti)
+                 + ". Colonne presenti: " + ", ".join(props))
+
+
+LIMITE_NOTION = 10000   # una ricerca dell'API Notion restituisce al massimo 10.000 righe (regola 11 del README)
+
+
+def id_gia_presenti():
+    """Tutti gli 'ID univoco' già in Notion.
+
+    Per il limite delle 10.000 righe la lettura è divisa per Categoria (18 ricerche da circa
+    1.500 righe). Se una arrivasse al limite, lo script si ferma invece di creare doppioni.
+    """
+    ids = set()
+    for categoria in sorted(CATEGORIE_SENIOR):
+        n, cursore = 0, None
+        while True:
+            corpo = {"page_size": 100,
+                     "filter": {"property": COLONNE["categoria"], "select": {"equals": categoria}}}
+            if cursore:
+                corpo["start_cursor"] = cursore
+            dati = notion("POST", f"/databases/{DATABASE_ID}/query", json=corpo)
+            for pagina in dati["results"]:
+                parti = pagina["properties"].get(COLONNE["uid"], {}).get("rich_text") or []
+                t = "".join(p.get("plain_text", "") for p in parti)
+                if t:
+                    ids.add(t)
+                n += 1
+            if not dati.get("has_more"):
+                break
+            cursore = dati["next_cursor"]
+        if n >= LIMITE_NOTION:
+            sys.exit(f"ERRORE: {categoria}: {n} righe, è il limite di Notion. Va divisa ancora la lettura.")
+    return ids
+
+
+def testo(v):
+    return {"rich_text": [{"text": {"content": str(v)[:2000]}}] if v else []}
+
+
+def scelta(v):
+    return {"select": {"name": str(v).replace(",", " ")[:100]} if v else None}
+
+
+def crea_riga(r):
+    """Scrive una riga nuova nel database (non modifica e non cancella mai righe esistenti)."""
+    props = {
+        COLONNE["titolo"]: {"title": [{"text": {"content": f"{r['Player 1']} vs {r['Player 2']}"[:2000]}}]},
+        COLONNE["p1"]: testo(r["Player 1"]), COLONNE["noc1"]: testo(r["NOC 1"]), COLONNE["id1"]: testo(r["ID WT 1"]),
+        COLONNE["p2"]: testo(r["Player 2"]), COLONNE["noc2"]: testo(r["NOC 2"]), COLONNE["id2"]: testo(r["ID WT 2"]),
+        COLONNE["gender"]: scelta(r["Gender"]), COLONNE["categoria"]: scelta(r["Categoria"]),
+        COLONNE["score"]: testo(r["Score"]), COLONNE["round"]: testo(r["Round"]),
+        COLONNE["decisione"]: scelta(r["Decisione"]), COLONNE["turno"]: scelta(r["Turno"]),
+        COLONNE["torneo"]: scelta(r["Torneo"]), COLONNE["livello"]: scelta(r["Livello"]),
+        COLONNE["data"]: {"date": {"start": r["Data"]} if r["Data"] else None},
+        COLONNE["fonte"]: {"url": r["Fonte"] or None},
+        COLONNE["uid"]: testo(r["ID univoco"]),
+    }
+    notion("POST", "/pages", json={"parent": {"database_id": DATABASE_ID}, "properties": props})
+
+
+# ====================================================================== GIRO COMPLETO
+COLONNE_CSV = ["ID univoco", "Torneo", "Livello", "Data", "Categoria", "Olimpica", "Gender", "Codice turno",
+               "Turno", "Player 1", "NOC 1", "ID WT 1", "Player 2", "NOC 2", "ID WT 2", "Score", "Round",
+               "Decisione", "Esito", "Fonte"]
+
+
+def esegui():
     limite = datetime.strptime(DATA_INIZIO, "%Y-%m-%d").date()
     oggi = date.today()
-    righe_rapporto = []
+    gia = set()
+    if not DRY_RUN:
+        if not NOTION_TOKEN or not DATABASE_ID:
+            sys.exit("ERRORE: mancano NOTION_TOKEN o NOTION_DATABASE_ID (Secrets del repository).")
+        controlla_colonne()
+        gia = id_gia_presenti()
+        log(f"Righe già presenti in Notion: {len(gia)}")
+    elif NOTION_TOKEN and DATABASE_ID:
+        try:                                            # in prova leggo Notion solo per contare i nuovi
+            controlla_colonne()
+            gia = id_gia_presenti()
+            log(f"(prova) Righe già presenti in Notion: {len(gia)}")
+        except (RuntimeError, SystemExit) as e:
+            log(f"(prova) Notion non letto: {e}")
 
-    def scrivi(r=""):
-        print(r)
-        righe_rapporto.append(r)
-
-    scrivi(f"Agente Taekwondo 0.1 - SOLO PROVA - {datetime.now():%d/%m/%Y %H:%M}")
-    scrivi(f"Fonte: {SITO}/competitions - gare dal {limite:%d/%m/%Y}")
     gare = elenco_gare()
-    scrivi(f"Gare nell'elenco del sito (tutti gli anni): {len(gare)}")
-
+    log(f"Gare nell'elenco del sito (tutti gli anni): {len(gare)} · lette quelle dal {limite:%d/%m/%Y}")
     scelte, scartate = [], Counter()
     for g in gare:
-        if not g["inizio"] or g["inizio"] < limite:
+        if not g["inizio"] or g["inizio"] < limite or g["inizio"] > oggi:
             continue
-        if SOLO_GARA and SOLO_GARA not in (g["slug"] + g["nome"]).lower():
+        if SOLO_GARA and SOLO_GARA not in (g["slug"] + " " + g["nome"]).lower():
             continue
         liv = livello_di(g["tipo"], g["nome"])
         if liv is None:
             scartate["non senior / non combattimento"] += 1
             continue
         if not g["url"]:
-            scartate["senza pagina dei risultati (in corso o mai pubblicata)"] += 1
-            scrivi(f"  · senza risultati: {g['nome']} ({g['inizio']})")
-            continue
-        if g["inizio"] > oggi:
-            scartate["futura"] += 1
+            scartate["senza pagina dei risultati"] += 1
+            log(f"  · senza pagina dei risultati (in corso o non pubblicata): {g['nome']} ({g['inizio']})")
             continue
         scelte.append((g, liv))
-    scrivi(f"Gare da leggere: {len(scelte)}   Scartate: {dict(scartate)}")
-    scrivi()
+    log(f"Gare da leggere: {len(scelte)} · scartate: {dict(scartate) or 'nessuna'}\n")
 
-    tutti, per_livello, problemi = [], defaultdict(lambda: [0, 0]), []
-    cat_scartate = Counter()
-    for g, liv in sorted(scelte, key=lambda x: x[0]["inizio"]):
-        incontri, errore = leggi_incontri(g, liv)
-        if errore:
-            problemi.append(f"{g['nome']}: {errore}")
+    uscita, cat_scartate, anomali = [], Counter(), []
+    controlli, per_livello = [], defaultdict(lambda: [0, 0])
+    scritte = errori = dettagli_letti = 0
+    for g, liv in sorted(scelte, key=lambda x: (x[0]["inizio"], x[0]["slug"])):
+        html = scarica(g["url"])
+        if html is None:
+            log(f"  ERRORE: pagina dei risultati non leggibile: {g['nome']}")
+            errori += 1
+            continue
+        incontri, grezze = leggi_incontri(html, g, liv)
+        if grezze != len(incontri):
+            controlli.append(f"{g['nome']}: righe nella pagina {grezze}, lette {len(incontri)}")
+        tenuti = []
         for i in incontri:
-            if i["categoria"] not in CATEGORIE_SENIOR:
-                cat_scartate[i["categoria"]] += 1
-        incontri = [i for i in incontri if i["categoria"] in CATEGORIE_SENIOR]
+            if i["Categoria"] not in CATEGORIE_SENIOR:
+                cat_scartate[i["Categoria"] or "(vuota)"] += 1
+            elif i["Esito"] == "anomalo":
+                anomali.append(i)
+            elif i["Esito"] == "ok":
+                tenuti.append(i)
+        nuovi = [i for i in tenuti if i["ID univoco"] not in gia]
         per_livello[liv][0] += 1
-        per_livello[liv][1] += len(incontri)
-        cat = {i["categoria"] for i in incontri}
-        print(f"  {g['inizio']} {liv:<24} {g['nome'][:60]:<60} incontri {len(incontri):>4}  categorie {len(cat)}")
-        tutti.extend(incontri)
+        per_livello[liv][1] += len(tenuti)
+        log(f"  {g['inizio']} {liv:<24} {g['nome'][:58]:<58} incontri {len(tenuti):>4} · nuovi {len(nuovi):>4}")
 
-    # ---- riepiloghi
-    scrivi("=== Gare e incontri per livello ===")
+        # pagine dei singoli incontri: solo gare principali e solo incontri nuovi
+        if DETTAGLI and liv in LIVELLI_DETTAGLIO:
+            da_aprire = nuovi if not DRY_RUN else nuovi[:3]      # in prova solo un campione per gara
+            for i in da_aprire:
+                if minuti() > TEMPO_MAX_MINUTI:
+                    break
+                if completa_con_dettaglio(i):
+                    dettagli_letti += 1
+        uscita.extend(tenuti)
+
+        if DRY_RUN:
+            continue
+        for n in nuovi:
+            if minuti() > TEMPO_MAX_MINUTI:
+                log(f"ATTENZIONE: fermo dopo {TEMPO_MAX_MINUTI:.0f} minuti; il prossimo lancio riprende da qui.")
+                return chiudi(uscita, cat_scartate, anomali, controlli, per_livello, scritte,
+                              errori + 1, dettagli_letti)
+            try:
+                crea_riga(n)
+                gia.add(n["ID univoco"])
+                scritte += 1
+                time.sleep(PAUSA_NOTION)
+            except RuntimeError as e:
+                log(f"      Errore su {n['Player 1']} vs {n['Player 2']}: {e}")
+                errori += 1
+    return chiudi(uscita, cat_scartate, anomali, controlli, per_livello, scritte, errori, dettagli_letti)
+
+
+def chiudi(uscita, cat_scartate, anomali, controlli, per_livello, scritte, errori, dettagli_letti):
+    """CSV di controllo e riepilogo finale."""
+    with open(CARTELLA / "prova_taekwondo.csv", "w", newline="", encoding="utf-8-sig") as f:
+        w = csv.DictWriter(f, fieldnames=COLONNE_CSV, delimiter=";", extrasaction="ignore")
+        w.writeheader()
+        w.writerows(uscita)
+    log("\n" + "=" * 78)
+    log("RIEPILOGO")
+    log("=" * 78)
     for liv, (ng, ni) in sorted(per_livello.items(), key=lambda x: -x[1][1]):
-        scrivi(f"  {liv:<26} gare {ng:>3}   incontri {ni:>6}")
-    scrivi(f"  {'TOTALE':<26} gare {sum(v[0] for v in per_livello.values()):>3}   incontri {len(tutti):>6}")
-    olimp = sum(1 for i in tutti if i["olimpica"] == "sì")
-    scrivi(f"  di cui nelle 8 categorie olimpiche: {olimp}")
-    scrivi()
-    scrivi("=== Turni (codice del sito) ===")
-    scrivi("  " + ", ".join(f"{k}={v}" for k, v in Counter(i["codice_turno"] for i in tutti).most_common()))
-    scrivi("=== Decisioni ===")
-    scrivi("  " + ", ".join(f"{k}={v}" for k, v in Counter(i["decisione"] for i in tutti).most_common()))
-    scrivi(f"  a tavolino ({', '.join(sorted(DECISIONI_A_TAVOLINO))}): "
-           f"{sum(1 for i in tutti if i['decisione'] in DECISIONI_A_TAVOLINO)}")
-    scrivi(f"  senza vincitore: {sum(1 for i in tutti if i['esito'] == 'senza vincitore')}")
-    anomali = [i for i in tutti if i["esito"] == "anomalo"]
-    scrivi(f"  anomali (due vincitori o stesso atleta): {len(anomali)}")
-    for i in anomali[:20]:
-        scrivi(f"    {i['torneo']} | {i['categoria']} {i['codice_turno']} | "
-               f"{i['player1']} ({i['noc1']}) - {i['player2']} ({i['noc2']}) {i['decisione']}")
-    ids = Counter(i["id"] for i in tutti)
-    scrivi(f"=== ID univoci ripetuti: {sum(1 for v in ids.values() if v > 1)} ===")
-    nomi_cat = Counter(i["categoria"] for i in tutti)
-    scrivi("=== Categorie (nome del sito) ===")
-    scrivi("  " + ", ".join(f"{k}={v}" for k, v in sorted(nomi_cat.items())))
+        log(f"  {liv:<26} gare {ng:>3}   incontri {ni:>6}")
+    log(f"  {'TOTALE':<26} gare {sum(v[0] for v in per_livello.values()):>3}   incontri {len(uscita):>6}")
+    log(f"  di cui nelle 8 categorie olimpiche: {sum(1 for i in uscita if i['Olimpica'] == 'sì')}")
+    log("Turni: " + ", ".join(f"{k}={v}" for k, v in Counter(i["Codice turno"] for i in uscita).most_common()))
+    log("Decisioni: " + ", ".join(f"{k}={v}" for k, v in Counter(i["Decisione"] for i in uscita).most_common()))
+    log(f"  a tavolino ({', '.join(sorted(DECISIONI_A_TAVOLINO))}): "
+        f"{sum(1 for i in uscita if i['Decisione'] in DECISIONI_A_TAVOLINO)} (scritti, l'ELO li escluderà)")
+    log(f"ID univoci ripetuti: {len(uscita) - len({i['ID univoco'] for i in uscita})} (deve essere 0)")
+    log(f"Pagine di dettaglio lette: {dettagli_letti}")
+    log(f"Controllo righe nella pagina / righe lette: "
+        f"{'tutto a posto' if not controlli else str(len(controlli)) + ' gare con differenze'}")
+    for c in controlli:
+        log(f"  · {c}")
+    if anomali:
+        log(f"Incontri anomali scartati (due vincitori o stesso atleta): {len(anomali)}")
+        for i in anomali[:20]:
+            log(f"  · {i['Torneo']} | {i['Categoria']} {i['Codice turno']} | {i['Player 1']} ({i['NOC 1']}) - "
+                f"{i['Player 2']} ({i['NOC 2']}) {i['Decisione']}")
     if cat_scartate:
-        scrivi(f"=== Incontri scartati perché la categoria non è senior: {sum(cat_scartate.values())} ===")
-        scrivi("  " + ", ".join(f"{k or '(vuota)'}={v}" for k, v in sorted(cat_scartate.items())))
-    if problemi:
-        scrivi("=== Problemi ===")
-        for p in problemi:
-            scrivi("  " + p)
+        log(f"Incontri scartati perché la categoria non è senior: {sum(cat_scartate.values())}")
+        log("  " + ", ".join(f"{k}={v}" for k, v in sorted(cat_scartate.items())))
+    ita = [i for i in uscita if i["Turno"] == "Finale" and "ITA" in (i["NOC 1"], i["NOC 2"])
+           and i["Livello"] in LIVELLI_DETTAGLIO]
+    log(f"\nControllo a campione · finali con italiani (gare principali): {len(ita)}")
+    for i in ita[:15]:
+        log(f"  {i['Torneo']} {i['Categoria']}: {i['Player 1']} ({i['NOC 1']}) b. {i['Player 2']} "
+            f"({i['NOC 2']}) {i['Score']} {i['Round']}")
+    log(f"\nRichieste al sito riuscite: {richieste['ok']} · pagine arrivate tagliate e riscaricate: "
+        f"{richieste['incomplete']} · fallite: {richieste['errori']}")
+    if DRY_RUN:
+        log("\nPROVA terminata: nessuna scrittura su Notion. File: prova_taekwondo.csv, rapporto_taekwondo.txt.")
+    else:
+        log(f"\nFatto. Righe scritte in Notion: {scritte}. Errori: {errori}. Minuti: {minuti():.0f}.")
+    return 1 if errori or not uscita else 0
 
-    # ---- campione di pagine di dettaglio (punti dei round e codice profilo WT)
-    if DETTAGLI and tutti:
-        scrivi()
-        scrivi(f"=== Campione di {DETTAGLI} pagine di dettaglio ===")
-        passo = max(1, len(tutti) // DETTAGLI)
-        for i in tutti[::passo][:DETTAGLI]:
-            d = leggi_dettaglio(i["fonte"])
-            if d:
-                scrivi(f"  {i['player1']} - {i['player2']} {i['score']} {i['decisione']} | "
-                       f"{d['titolo']} | round: {' ; '.join(d['rounds'])} | profili: {' '.join(d['profili'])}")
 
-    scrivi()
-    scrivi(f"Richieste al sito riuscite: {richieste['ok']}, fallite: {richieste['errori']}")
-
-    with open("prova_taekwondo.csv", "w", newline="", encoding="utf-8-sig") as f:
-        if tutti:
-            w = csv.DictWriter(f, fieldnames=list(tutti[0].keys()), delimiter=";")
-            w.writeheader()
-            w.writerows(tutti)
-    with open("rapporto_taekwondo.txt", "w", encoding="utf-8") as f:
-        f.write("\n".join(righe_rapporto) + "\n")
-    print("\nScritti rapporto_taekwondo.txt e prova_taekwondo.csv (nessuna scrittura su Notion).")
-    if richieste["ok"] == 0:
-        sys.exit(1)
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--da-file", help="pagina 'Match results' salvata da analizzare (collaudo senza rete)")
+    args = ap.parse_args()
+    log(f"Agente Taekwondo 0.2 · {'SOLO PROVA (non scrive su Notion)' if DRY_RUN else 'SCRITTURA su Notion'}"
+        f" · {datetime.now():%d/%m/%Y %H:%M}")
+    if args.da_file:
+        finta = {"slug": "file", "nome": "file", "fine": None, "url": "file"}
+        incontri, grezze = leggi_incontri(Path(args.da_file).read_text(encoding="utf-8"), finta, "prova")
+        log(f"Righe nella pagina: {grezze} · lette: {len(incontri)}")
+        for i in incontri[:20]:
+            log(f"  {i['Codice turno']:<4} {i['Categoria']:<12} {i['Player 1']} ({i['NOC 1']}) b. "
+                f"{i['Player 2']} ({i['NOC 2']}) {i['Score']} {i['Decisione']}")
+        return 0
+    return esegui()
 
 
 if __name__ == "__main__":
-    main()
+    codice = 1
+    try:
+        codice = main()
+    except SystemExit as e:
+        codice = e.code if isinstance(e.code, int) else 1
+        if not isinstance(e.code, int):
+            log(str(e.code))
+    except Exception:                       # qualsiasi errore finisce nel rapporto
+        import traceback
+        log(traceback.format_exc())
+    finally:
+        (CARTELLA / "rapporto_taekwondo.txt").write_text("\n".join(_righe_log) + "\n", encoding="utf-8")
+    sys.exit(codice)
