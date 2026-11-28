@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Agente Taekwondo – risultati World Taekwondo -> Notion (scheda 61)
 
-Versione 0.3 (28/11/2026, sessione 2)
+Versione 0.3.1 (28/11/2026, sessione 2)
 -------------------------------------
 Legge dal sito ufficiale dei risultati di World Taekwondo
     https://results.worldtaekwondo.org/competitions
 (è il sito che la pagina "RECORD & STATS" di worldtaekwondo.org mostra dentro un riquadro)
 gli incontri delle gare SENIOR di combattimento dal 1/1/2025 e li scrive nel database Notion
 "🦵 Agente Taekwondo", UNA RIGA PER INCONTRO, con il vincitore sempre come Player 1.
+
+Novità della 0.3.1: il campo SOLO_GARA accetta anche "solo_gara = roma-2026" (era la causa delle
+prove con "gare 0": nel campo va scritto solo roma-2026).
 
 Novità della 0.3 (dopo la prova su GitHub con "gare 0")
   - Date dell'elenco lette in più formati (anche "Nov 28 - 29, 2026"): se il sito le scrive in un
@@ -19,8 +22,7 @@ Novità della 0.3 (dopo la prova su GitHub con "gare 0")
 
 Novità della 0.2 rispetto alla 0.1
   - Controllo delle pagine scaricate: se una pagina arriva tagliata (manca la fine "</html>")
-    viene riscaricata. Nella prova su GitHub la pagina di Roma era arrivata incompleta
-    (201 incontri invece di 238) senza che Python segnalasse errori.
+    viene riscaricata (requests non dà errore se la connessione si interrompe a metà).
   - Controllo dei conteggi: righe nella pagina contro righe lette; differenze nel rapporto.
   - Scrittura su Notion (solo righe nuove: nessuna modifica, nessuna cancellazione).
   - Per le gare principali apre anche la pagina di ogni incontro: punti dei round e codici WT.
@@ -64,7 +66,10 @@ AVVIO = time.monotonic()
 # ====================================================================== IMPOSTAZIONI
 SITO = "https://results.worldtaekwondo.org"
 DATA_INIZIO = os.getenv("DATA_INIZIO", "").strip() or "2025-01-01"
-SOLO_GARA = os.getenv("SOLO_GARA", "").strip().lower()
+# Pezzo dell'indirizzo della gara (es. "roma-2026"). Se nel campo si scrive anche il nome del campo
+# ("solo_gara = roma-2026") o si mettono le virgolette, lo script li toglie da solo.
+SOLO_GARA = re.sub(r"^\s*solo_gara\s*[=:]\s*", "", os.getenv("SOLO_GARA", ""), flags=re.I)
+SOLO_GARA = SOLO_GARA.strip().strip("'\"").strip().lower()
 DETTAGLI = os.getenv("DETTAGLI", "true").strip().lower() != "false"
 # Diagnosi: salva nella cartella "pagine" le prime pagine scaricate così come arrivano a GitHub
 # (finiscono negli Artifacts del workflow, per controllarle con Claude).
@@ -182,7 +187,7 @@ def scarica(url):
     """Scarica una pagina del sito; riprova fino a 4 volte. None se 404 o se non arriva intera.
 
     Una pagina è "intera" se contiene la chiusura </html>: se la connessione si interrompe a metà,
-    requests restituisce il pezzo arrivato SENZA dare errore (è quello che è successo a Roma).
+    requests restituisce il pezzo arrivato SENZA dare errore.
     """
     for tentativo in range(4):
         try:
@@ -618,7 +623,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--da-file", help="pagina 'Match results' salvata da analizzare (collaudo senza rete)")
     args = ap.parse_args()
-    log(f"Agente Taekwondo 0.3 · {'SOLO PROVA (non scrive su Notion)' if DRY_RUN else 'SCRITTURA su Notion'}"
+    log(f"Agente Taekwondo 0.3.1 · {'SOLO PROVA (non scrive su Notion)' if DRY_RUN else 'SCRITTURA su Notion'}"
         f" · {datetime.now():%d/%m/%Y %H:%M}")
     if args.da_file:
         finta = {"slug": "file", "nome": "file", "fine": None, "url": "file"}
