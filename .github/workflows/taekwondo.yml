@@ -1,25 +1,32 @@
-# Workflow "Agente Taekwondo" - versione 1 (solo prova, sessione 1)
-# Va creato su GitHub con "Add file -> Create new file", scrivendo come nome:
+# Workflow "Agente Taekwondo" - versione 2 (28/11/2026, sessione 2)
+# Va creato (o sostituito) su GitHub con "Add file -> Create new file", nome:
 #   .github/workflows/taekwondo.yml
 name: Agente Taekwondo
 
 on:
-  workflow_dispatch:          # parte solo a mano: Actions -> Agente Taekwondo -> Run workflow
+  workflow_dispatch:          # parte a mano: Actions -> Agente Taekwondo -> Run workflow
     inputs:
-      data_inizio:
-        description: "Prima data da leggere (AAAA-MM-GG)"
-        default: "2025-01-01"
+      dry_run:
+        description: "Solo prova (non scrive su Notion)?"
+        type: choice
+        options: ["true", "false"]
+        default: "true"
       solo_gara:
         description: "Facoltativo: legge solo le gare il cui indirizzo contiene questo testo (es. roma-2026)"
         default: ""
+      data_inizio:
+        description: "Prima data da leggere (AAAA-MM-GG)"
+        default: "2025-01-01"
       dettagli:
-        description: "Quante pagine di dettaglio aprire come campione"
-        default: "20"
+        description: "Apre le pagine dei singoli incontri delle gare principali (punti dei round e ID WT)?"
+        type: choice
+        options: ["true", "false"]
+        default: "true"
 
 jobs:
-  prova:
+  agente:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 350      # il primo caricamento (circa 28.000 incontri) richiede 2 lanci: il secondo riprende da solo
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -27,11 +34,14 @@ jobs:
           python-version: "3.12"
       - name: Installa il necessario
         run: pip install -r requirements.txt
-      - name: Legge il sito World Taekwondo (non scrive su Notion)
+      - name: Legge World Taekwondo e scrive su Notion
         env:
-          DATA_INIZIO: ${{ inputs.data_inizio }}
+          NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
+          NOTION_DATABASE_ID: ${{ secrets.NOTION_DATABASE_ID }}
+          DRY_RUN: ${{ inputs.dry_run || 'true' }}
           SOLO_GARA: ${{ inputs.solo_gara }}
-          DETTAGLI: ${{ inputs.dettagli }}
+          DATA_INIZIO: ${{ inputs.data_inizio }}
+          DETTAGLI: ${{ inputs.dettagli || 'true' }}
         run: python -u scrape_taekwondo.py
       - name: Conserva rapporto e CSV (scaricabili da "Artifacts")
         if: always()
