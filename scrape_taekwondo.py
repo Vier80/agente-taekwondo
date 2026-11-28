@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
 """Agente Taekwondo – risultati World Taekwondo -> Notion (scheda 61)
 
-Versione 0.3.1 (28/11/2026, sessione 2)
+Versione 0.4 (28/11/2026, sessione 2)
 -------------------------------------
 Legge dal sito ufficiale dei risultati di World Taekwondo
     https://results.worldtaekwondo.org/competitions
 (è il sito che la pagina "RECORD & STATS" di worldtaekwondo.org mostra dentro un riquadro)
 gli incontri delle gare SENIOR di combattimento dal 1/1/2025 e li scrive nel database Notion
 "🦵 Agente Taekwondo", UNA RIGA PER INCONTRO, con il vincitore sempre come Player 1.
+
+Novità della 0.4 (dopo la prova completa del 28/11/2026: 27.608 incontri)
+  - Categorie scritte in modo diverso ("MEN -58kg", "Men-54kg", "Women+73kg") riportate al formato
+    "Men -58kg": prima circa 400 incontri senior venivano scartati (Combaxx 2025 ne aveva 0).
+  - Decisione "Win by DSQ on Weigh In" (squalifica al peso) scritta come "DSQ"; riconosciuta anche PUN.
+  - Nei punti dei round si saltano i round non disputati ("---").
 
 Novità della 0.3.1: il campo SOLO_GARA accetta anche "solo_gara = roma-2026" (era la causa delle
 prove con "gare 0": nel campo va scritto solo roma-2026).
@@ -136,9 +142,37 @@ CATEGORIE_SENIOR = OLIMPICHE | {
     "Men -54kg", "Men -63kg", "Men -74kg", "Men -87kg", "Men +87kg",
     "Women -46kg", "Women -53kg", "Women -62kg", "Women -73kg", "Women +73kg"}
 
+RE_CATEGORIA = re.compile(r"^\s*(men|women)\s*([+-])\s*(\d+)\s*kg\s*$", re.I)
+
+
+def normalizza_categoria(testo_cat):
+    """Scrive la categoria sempre nello stesso modo: 'MEN -58kg', 'Men-58kg', 'men - 58 KG' -> 'Men -58kg'.
+    Alcune gare (Europei-Africani 2026, Combaxx 2025, CJ Viet Nam Open 2025...) usano maiuscole o
+    spazi diversi: senza questa correzione i loro incontri senior venivano scartati.
+    I nomi che non sono 'Men/Women ±NNkg' (es. 'Boys -45kg') restano come sono e vengono scartati."""
+    m = RE_CATEGORIA.match(testo_cat or "")
+    if not m:
+        return testo_cat
+    return f"{m.group(1).capitalize()} {m.group(2)}{int(m.group(3))}kg"
+
+
 # Decisioni: PTF punti, RSC l'arbitro ferma l'incontro, PTG distacco, SUP superiorità,
-# WDR ritiro, DSQ/DQB squalifica. Le ultime tre sono "a tavolino": si scrivono, l'ELO le escluderà.
+# PUN dichiarazione di sanzione (troppi gam-jeom: incontro disputato), WDR ritiro,
+# DSQ/DQB squalifica. WDR, DSQ e DQB sono "a tavolino": si scrivono, l'ELO li escluderà.
 DECISIONI_A_TAVOLINO = {"WDR", "DSQ", "DQB"}
+
+
+def normalizza_decisione(testo_dec):
+    """Codici della decisione sempre corti (vanno in un select di Notion).
+    'Win by DSQ on Weigh In' (squalifica al peso, incontro non disputato) -> 'DSQ'."""
+    t = pulisci(testo_dec)
+    if re.fullmatch(r"[A-Z]{2,4}", t):
+        return t
+    if re.search(r"\bDSQ\b|disqualif", t, re.I):
+        return "DSQ"
+    if re.search(r"withdr", t, re.I):
+        return "WDR"
+    return t[:20]
 
 # Nomi ESATTI delle colonne del db "🦵 Agente Taekwondo" (creato da Claude il 28/11/2026, scheda 61 §6)
 COLONNE = {
@@ -318,7 +352,7 @@ def leggi_incontri(html, gara, livello):
             continue
         # turno e categoria sono scritti solo sulla prima riga di ogni gruppo: li "trascino" sotto
         turno = testo_cella(c[0]) or turno
-        categoria = testo_cella(c[1]) or categoria
+        categoria = normalizza_categoria(testo_cella(c[1])) or categoria
         noc_a, nome_a, nome_b, noc_b = testo_cella(c[2]), testo_cella(c[3]), testo_cella(c[6]), testo_cella(c[7])
         vince_a = "winner" in (c[3].get("class") or [])
         vince_b = "winner" in (c[6].get("class") or [])
@@ -348,7 +382,7 @@ def leggi_incontri(html, gara, livello):
             "Gender": genere, "Codice turno": turno,
             "Turno": TURNI.get(turno) or (f"Tabellone da {dim.group(1)}" if dim else turno),
             "Player 1": p1, "NOC 1": n1, "ID WT 1": "", "Player 2": p2, "NOC 2": n2, "ID WT 2": "",
-            "Score": f"{s1}-{s2}", "Round": "", "Decisione": testo_cella(c[5]), "Esito": esito,
+            "Score": f"{s1}-{s2}", "Round": "", "Decisione": normalizza_decisione(testo_cella(c[5])), "Esito": esito,
             "Fonte": f"{gara['url']}/{uuid}" if uuid else gara["url"], "_invertito": invertito,
         })
     return incontri, righe_grezze
@@ -361,8 +395,9 @@ def leggi_dettaglio(html):
     rounds = []
     for tr in soup.select("tr.match-detail-round-score"):
         td = [testo_cella(x) for x in tr.find_all("td")]
-        if len(td) >= 3:
-            rounds.append((td[0], td[1], td[2]))       # (punti sinistra, R1, punti destra)
+        # (punti sinistra, R1, punti destra); i round non disputati ("---") si saltano
+        if len(td) >= 3 and (td[0].isdigit() or td[2].isdigit()):
+            rounds.append((td[0], td[1], td[2]))
     profili = [a["href"].rstrip("/").split("/")[-1] for a in soup.select("a.btn-profile[href]")]
     return rounds, profili
 
@@ -623,7 +658,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--da-file", help="pagina 'Match results' salvata da analizzare (collaudo senza rete)")
     args = ap.parse_args()
-    log(f"Agente Taekwondo 0.3.1 · {'SOLO PROVA (non scrive su Notion)' if DRY_RUN else 'SCRITTURA su Notion'}"
+    log(f"Agente Taekwondo 0.4 · {'SOLO PROVA (non scrive su Notion)' if DRY_RUN else 'SCRITTURA su Notion'}"
         f" · {datetime.now():%d/%m/%Y %H:%M}")
     if args.da_file:
         finta = {"slug": "file", "nome": "file", "fine": None, "url": "file"}
