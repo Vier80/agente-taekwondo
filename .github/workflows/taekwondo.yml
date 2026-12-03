@@ -1,4 +1,4 @@
-# Workflow "Agente Taekwondo" - versione 4 (01/12/2026, scheda 61 §10)
+# Workflow "Agente Taekwondo" - versione 5 (03/12/2026, scheda 61 §10 e §11)
 # Si modifica su GitHub aprendo .github/workflows/taekwondo.yml con la matita ✏️
 # (oppure "Add file -> Create new file", nome: .github/workflows/taekwondo.yml)
 #
@@ -9,7 +9,9 @@
 #
 # Storia: v3 (28/11) input salva_pagine;
 #         v4 (01/12) NOVITÀ: input "elo", un lancio alla volta (concurrency) e passaggio finale
-#                    che avvia «ELO Taekwondo» nel repo map-q-la28 (come lo shooting, scheda 60).
+#                    che avvia «ELO Taekwondo» nel repo map-q-la28 (come lo shooting, scheda 60);
+#         v5 (03/12) NOVITÀ: input "pulizia" (toglie gli incontri scritti due volte, scheda 61 §11).
+#                    Il cron NON lo usa: si lancia solo a mano, prima con dry_run = true.
 name: Agente Taekwondo
 
 on:
@@ -35,6 +37,13 @@ on:
         description: "Diagnosi: salva le prime 25 pagine scaricate negli Artifacts?"
         type: choice
         options: ["true", "false"]
+        default: "false"
+      pulizia:
+        # NOVITÀ v5: "true" = cerca gli incontri già scritti due volte in Notion e ne tiene uno solo
+        # (con dry_run = true li elenca soltanto nel file pulizia_taekwondo.csv)
+        description: "Pulizia dei doppioni già in Notion (solo a mano)?"
+        type: choice
+        options: ["false", "true"]
         default: "false"
       elo:
         # NOVITÀ v4: "false" = non avviare l'ELO alla fine (di norma resta "true")
@@ -69,6 +78,7 @@ jobs:
           DATA_INIZIO: ${{ inputs.data_inizio || '2025-01-01' }}
           DETTAGLI: ${{ inputs.dettagli || 'true' }}
           SALVA_PAGINE: ${{ inputs.salva_pagine || 'false' }}
+          PULIZIA: ${{ inputs.pulizia || 'false' }}     # NOVITÀ v5: il cron non lo passa, quindi vale false
         run: python -u scrape_taekwondo.py
       - name: Conserva rapporto, CSV e pagine salvate (scaricabili da "Artifacts")
         if: always()
@@ -78,6 +88,7 @@ jobs:
           path: |
             rapporto_taekwondo.txt
             prova_taekwondo.csv
+            pulizia_taekwondo.csv
             pagine/
           if-no-files-found: ignore
 
