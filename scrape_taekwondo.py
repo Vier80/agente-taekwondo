@@ -1,13 +1,26 @@
 #!/usr/bin/env python3
 """Agente Taekwondo – risultati World Taekwondo -> Notion (scheda 61)
 
-Versione 0.4 (28/11/2026, sessione 2)
--------------------------------------
+Versione 0.5 (03/12/2026)
+-------------------------
 Legge dal sito ufficiale dei risultati di World Taekwondo
     https://results.worldtaekwondo.org/competitions
 (è il sito che la pagina "RECORD & STATS" di worldtaekwondo.org mostra dentro un riquadro)
 gli incontri delle gare SENIOR di combattimento dal 1/1/2025 e li scrive nel database Notion
 "🦵 Agente Taekwondo", UNA RIGA PER INCONTRO, con il vincitore sempre come Player 1.
+
+Novità della 0.5 (03/12/2026: incontri scritti due volte)
+  - Il sito a volte cambia il codice (uuid) di tutti gli incontri di una gara già pubblicata
+    (Astana GP Final 2026, Zagreb Open 2026) e in alcune gare elenca lo stesso incontro due volte
+    con due codici diversi (China Open 2026, Giochi del Mediterraneo 2026, Fujairah 2026).
+    Con il solo «ID univoco» questi incontri finivano due volte in Notion.
+  - Nuovo controllo: oltre all'«ID univoco» si confronta la CHIAVE DEL CONTENUTO
+    (gara + categoria + turno + vincitore + sconfitto + punteggio). Un incontro con la stessa chiave
+    di una riga già presente (o già letta nello stesso lancio) non si scrive.
+  - PULIZIA=true: trova le righe doppie già in Notion e ne tiene una sola per incontro
+    (quella il cui codice è ancora sul sito; a parità, la più vecchia). Le altre vanno nel
+    cestino di Notion (recuperabili per 30 giorni). Con DRY_RUN=true le elenca soltanto
+    (pulizia_taekwondo.csv). Si usa solo a mano, mai dal cron (regola 10 del README).
 
 Novità della 0.4 (dopo la prova completa del 28/11/2026: 27.608 incontri)
   - Categorie scritte in modo diverso ("MEN -58kg", "Men-54kg", "Women+73kg") riportate al formato
@@ -44,7 +57,8 @@ Variabili (Secrets del repository): NOTION_TOKEN, NOTION_DATABASE_ID.
 DRY_RUN=true (predefinito) = solo prova: legge Notion se può, NON scrive, e salva
 prova_taekwondo.csv e rapporto_taekwondo.txt.
 Altre variabili facoltative: DATA_INIZIO (AAAA-MM-GG), SOLO_GARA (pezzo dell'indirizzo della gara),
-DETTAGLI (true/false: pagine dei singoli incontri per le gare principali), TEMPO_MAX_MINUTI.
+DETTAGLI (true/false: pagine dei singoli incontri per le gare principali), TEMPO_MAX_MINUTI,
+PULIZIA (true/false: toglie i doppioni già scritti, vedi sopra).
 
 Uso
 ---
@@ -92,6 +106,8 @@ _grezzo = os.getenv("NOTION_DATABASE_ID", "").strip().replace("-", "")
 _trovato = re.search(r"[0-9a-fA-F]{32}", _grezzo)
 DATABASE_ID = _trovato.group(0) if _trovato else _grezzo
 DRY_RUN = os.getenv("DRY_RUN", "true").strip().lower() != "false"
+# NOVITÀ 0.5: pulizia dei doppioni già scritti in Notion (solo se chiesta esplicitamente)
+PULIZIA = os.getenv("PULIZIA", "false").strip().lower() == "true"
 
 INTESTAZIONI = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -446,13 +462,36 @@ def controlla_colonne():
 LIMITE_NOTION = 10000   # una ricerca dell'API Notion restituisce al massimo 10.000 righe (regola 11 del README)
 
 
-def id_gia_presenti():
-    """Tutti gli 'ID univoco' già in Notion.
+def chiave_contenuto(slug, categoria, turno, p1, p2, score):
+    """NOVITÀ 0.5 · 'Impronta' di un incontro che non dipende dal codice (uuid) del sito:
+    gara + categoria + turno + vincitore + sconfitto + punteggio, senza maiuscole e spazi doppi.
+    Due righe con la stessa impronta sono lo stesso incontro, anche se il sito ha cambiato il codice."""
+    parti = [slug, categoria, turno, p1, p2, score]
+    return "|".join(pulisci(x).lower() for x in parti)
+
+
+def chiave_di(inc):
+    """Impronta di un incontro appena letto dal sito (slug = parte dell'ID univoco prima di '|')."""
+    return chiave_contenuto(inc["ID univoco"].split("|")[0], inc["Categoria"], inc["Turno"],
+                            inc["Player 1"], inc["Player 2"], inc["Score"])
+
+
+def _testo_prop(pagina, nome):
+    """Legge una proprietà di testo, titolo o select di una pagina Notion come testo semplice."""
+    p = pagina["properties"].get(nome) or {}
+    if p.get("type") == "select":
+        return (p.get("select") or {}).get("name", "") or ""
+    parti = p.get("rich_text") or p.get("title") or []
+    return "".join(x.get("plain_text", "") for x in parti)
+
+
+def righe_notion():
+    """Tutte le righe già in Notion, con ID univoco, impronta, id della pagina e data di creazione.
 
     Per il limite delle 10.000 righe la lettura è divisa per Categoria (18 ricerche da circa
     1.500 righe). Se una arrivasse al limite, lo script si ferma invece di creare doppioni.
     """
-    ids = set()
+    righe = []
     for categoria in sorted(CATEGORIE_SENIOR):
         n, cursore = 0, None
         while True:
@@ -462,17 +501,70 @@ def id_gia_presenti():
                 corpo["start_cursor"] = cursore
             dati = notion("POST", f"/databases/{DATABASE_ID}/query", json=corpo)
             for pagina in dati["results"]:
-                parti = pagina["properties"].get(COLONNE["uid"], {}).get("rich_text") or []
-                t = "".join(p.get("plain_text", "") for p in parti)
-                if t:
-                    ids.add(t)
+                uid = _testo_prop(pagina, COLONNE["uid"])
+                if uid:
+                    righe.append({
+                        "pagina": pagina["id"], "uid": uid, "creata": pagina.get("created_time", ""),
+                        "chiave": chiave_contenuto(uid.split("|")[0], categoria,
+                                                   _testo_prop(pagina, COLONNE["turno"]),
+                                                   _testo_prop(pagina, COLONNE["p1"]),
+                                                   _testo_prop(pagina, COLONNE["p2"]),
+                                                   _testo_prop(pagina, COLONNE["score"])),
+                        "descr": f"{_testo_prop(pagina, COLONNE['torneo'])} | {categoria} | "
+                                 f"{_testo_prop(pagina, COLONNE['turno'])} | {_testo_prop(pagina, COLONNE['titolo'])}",
+                    })
                 n += 1
             if not dati.get("has_more"):
                 break
             cursore = dati["next_cursor"]
         if n >= LIMITE_NOTION:
             sys.exit(f"ERRORE: {categoria}: {n} righe, è il limite di Notion. Va divisa ancora la lettura.")
-    return ids
+    return righe
+
+
+def pulisci_doppioni(righe, uid_sul_sito, slug_letti):
+    """NOVITÀ 0.5 · Righe con la stessa impronta: ne tiene UNA e manda le altre nel cestino di Notion.
+
+    Quale tenere: quella il cui ID univoco è ancora sul sito (così 'Fonte' porta alla pagina giusta);
+    se sono più d'una o nessuna, la più vecchia. Si guardano solo le gare lette in questo lancio.
+    Con DRY_RUN=true non tocca nulla: elenca le righe in pulizia_taekwondo.csv.
+    Restituisce (doppioni trovati, righe spostate nel cestino, errori).
+    """
+    gruppi = defaultdict(list)
+    for r_ in righe:
+        if r_["uid"].split("|")[0] in slug_letti:
+            gruppi[r_["chiave"]].append(r_)
+    da_togliere = []
+    for lista in gruppi.values():
+        if len(lista) < 2:
+            continue
+        # ordine: prima le righe ancora sul sito, poi la più vecchia -> la prima si tiene
+        lista.sort(key=lambda x: (x["uid"] not in uid_sul_sito, x["creata"]))
+        da_togliere.extend((x, lista[0]) for x in lista[1:])
+    with open(CARTELLA / "pulizia_taekwondo.csv", "w", newline="", encoding="utf-8-sig") as f:
+        w = csv.writer(f, delimiter=";")
+        w.writerow(["Riga da togliere", "ID univoco da togliere", "Creata il", "ID univoco che resta", "Incontro"])
+        for x, tieni in da_togliere:
+            w.writerow([x["pagina"], x["uid"], x["creata"][:16], tieni["uid"], x["descr"]])
+    per_gara = Counter(x["descr"].split(" | ")[0] for x, _ in da_togliere)
+    log(f"\nPULIZIA · righe doppie da togliere: {len(da_togliere)}"
+        + (" (solo elenco: è una prova)" if DRY_RUN else ""))
+    for gara, n in per_gara.most_common():
+        log(f"  · {gara}: {n}")
+    tolte = errori = 0
+    if DRY_RUN:
+        return len(da_togliere), 0, 0
+    for x, _ in da_togliere:
+        try:
+            # "archived": true = la pagina va nel cestino di Notion (si recupera per 30 giorni)
+            notion("PATCH", f"/pages/{x['pagina']}", json={"archived": True})
+            tolte += 1
+            time.sleep(PAUSA_NOTION)
+        except RuntimeError as e:
+            log(f"      Errore nel togliere {x['uid']}: {e}")
+            errori += 1
+    log(f"PULIZIA · righe spostate nel cestino di Notion: {tolte} · errori: {errori}")
+    return len(da_togliere), tolte, errori
 
 
 def testo(v):
@@ -509,20 +601,24 @@ COLONNE_CSV = ["ID univoco", "Torneo", "Livello", "Data", "Categoria", "Olimpica
 def esegui():
     limite = datetime.strptime(DATA_INIZIO, "%Y-%m-%d").date()
     oggi = date.today()
-    gia = set()
+    righe = []
     if not DRY_RUN:
         if not NOTION_TOKEN or not DATABASE_ID:
             sys.exit("ERRORE: mancano NOTION_TOKEN o NOTION_DATABASE_ID (Secrets del repository).")
         controlla_colonne()
-        gia = id_gia_presenti()
-        log(f"Righe già presenti in Notion: {len(gia)}")
+        righe = righe_notion()
+        log(f"Righe già presenti in Notion: {len(righe)}")
     elif NOTION_TOKEN and DATABASE_ID:
         try:                                            # in prova leggo Notion solo per contare i nuovi
             controlla_colonne()
-            gia = id_gia_presenti()
-            log(f"(prova) Righe già presenti in Notion: {len(gia)}")
+            righe = righe_notion()
+            log(f"(prova) Righe già presenti in Notion: {len(righe)}")
         except (RuntimeError, SystemExit) as e:
             log(f"(prova) Notion non letto: {e}")
+    gia = {r_["uid"] for r_ in righe}                   # ID univoci già scritti
+    gia_chiavi = {r_["chiave"] for r_ in righe}         # NOVITÀ 0.5: impronte già scritte
+    if PULIZIA and not righe:
+        sys.exit("ERRORE: PULIZIA chiesta ma Notion non è stato letto (mancano i Secrets?).")
 
     gare = elenco_gare()
     log(f"Gare nell'elenco del sito (tutti gli anni): {len(gare)} · lette quelle dal {limite:%d/%m/%Y}")
@@ -556,6 +652,8 @@ def esegui():
     uscita, cat_scartate, anomali = [], Counter(), []
     controlli, per_livello = [], defaultdict(lambda: [0, 0])
     scritte = errori = dettagli_letti = 0
+    doppi_sito = doppi_notion = 0                       # NOVITÀ 0.5: contatori dei doppioni evitati
+    uid_sul_sito, slug_letti = set(), set()             # per la PULIZIA
     for g, liv in sorted(scelte, key=lambda x: (x[0]["inizio"], x[0]["slug"])):
         html = scarica(g["url"])
         if html is None:
@@ -565,15 +663,30 @@ def esegui():
         incontri, grezze = leggi_incontri(html, g, liv)
         if grezze != len(incontri):
             controlli.append(f"{g['nome']}: righe nella pagina {grezze}, lette {len(incontri)}")
-        tenuti = []
+        slug_letti.add(g["slug"])
+        tenuti, chiavi_gara = [], set()
         for i in incontri:
             if i["Categoria"] not in CATEGORIE_SENIOR:
                 cat_scartate[i["Categoria"] or "(vuota)"] += 1
             elif i["Esito"] == "anomalo":
                 anomali.append(i)
             elif i["Esito"] == "ok":
+                uid_sul_sito.add(i["ID univoco"])
+                # NOVITÀ 0.5: lo stesso incontro elencato due volte nella pagina (con due codici) si tiene una volta
+                k = chiave_di(i)
+                if k in chiavi_gara:
+                    doppi_sito += 1
+                    continue
+                chiavi_gara.add(k)
                 tenuti.append(i)
-        nuovi = [i for i in tenuti if i["ID univoco"] not in gia]
+        nuovi = []
+        for i in tenuti:
+            if i["ID univoco"] in gia:
+                continue
+            if chiave_di(i) in gia_chiavi:       # NOVITÀ 0.5: stesso incontro già scritto con un altro codice
+                doppi_notion += 1
+                continue
+            nuovi.append(i)
         per_livello[liv][0] += 1
         per_livello[liv][1] += len(tenuti)
         log(f"  {g['inizio']} {liv:<24} {g['nome'][:58]:<58} incontri {len(tenuti):>4} · nuovi {len(nuovi):>4}")
@@ -598,11 +711,17 @@ def esegui():
             try:
                 crea_riga(n)
                 gia.add(n["ID univoco"])
+                gia_chiavi.add(chiave_di(n))
                 scritte += 1
                 time.sleep(PAUSA_NOTION)
             except RuntimeError as e:
                 log(f"      Errore su {n['Player 1']} vs {n['Player 2']}: {e}")
                 errori += 1
+    log(f"\nDoppioni evitati (NOVITÀ 0.5): incontri elencati due volte nella pagina del sito {doppi_sito} · "
+        f"incontri già in Notion con un altro codice {doppi_notion}")
+    if PULIZIA:
+        _, _, err_pulizia = pulisci_doppioni(righe, uid_sul_sito, slug_letti)
+        errori += err_pulizia
     return chiudi(uscita, cat_scartate, anomali, controlli, per_livello, scritte, errori, dettagli_letti)
 
 
@@ -658,7 +777,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--da-file", help="pagina 'Match results' salvata da analizzare (collaudo senza rete)")
     args = ap.parse_args()
-    log(f"Agente Taekwondo 0.4 · {'SOLO PROVA (non scrive su Notion)' if DRY_RUN else 'SCRITTURA su Notion'}"
+    log(f"Agente Taekwondo 0.5 · {'SOLO PROVA (non scrive su Notion)' if DRY_RUN else 'SCRITTURA su Notion'}"
         f" · {datetime.now():%d/%m/%Y %H:%M}")
     if args.da_file:
         finta = {"slug": "file", "nome": "file", "fine": None, "url": "file"}
