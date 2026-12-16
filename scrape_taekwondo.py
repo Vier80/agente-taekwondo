@@ -1,13 +1,23 @@
 #!/usr/bin/env python3
 """Agente Taekwondo – risultati World Taekwondo -> Notion (scheda 61)
 
-Versione 0.5 (03/12/2026)
+Versione 0.6 (16/12/2026)
 -------------------------
 Legge dal sito ufficiale dei risultati di World Taekwondo
     https://results.worldtaekwondo.org/competitions
 (è il sito che la pagina "RECORD & STATS" di worldtaekwondo.org mostra dentro un riquadro)
 gli incontri delle gare SENIOR di combattimento dal 1/1/2025 e li scrive nel database Notion
 "🦵 Agente Taekwondo", UNA RIGA PER INCONTRO, con il vincitore sempre come Player 1.
+
+Novità della 0.6 (16/12/2026: righe doppie con lo stesso «ID univoco»)
+  - A inizio lancio l'agente legge da Notion tutte le righe già scritte; ogni tanto Notion ne
+    restituisce qualcuna in meno (es. 13/12/2026: 30.235 righe lette invece di almeno 30.240) e
+    quelle righe venivano riscritte (Wuxi 2026 Grand Slam Champions Series: 9 righe doppie).
+  - Nuovo DOPPIO CONTROLLO: prima di scrivere un incontro nuovo l'agente chiede a Notion se esiste
+    già una riga con stessa gara, categoria, turno, vincitore, sconfitto e punteggio. Se c'è, non scrive.
+    È una domanda per incontro nuovo (di solito poche al giorno). VERIFICA=false la spegne
+    (solo per caricamenti molto grandi, quando il database è vuoto).
+  - Nel rapporto: «righe trovate già in Notion al doppio controllo: N».
 
 Novità della 0.5 (03/12/2026: incontri scritti due volte)
   - Il sito a volte cambia il codice (uuid) di tutti gli incontri di una gara già pubblicata
@@ -58,7 +68,8 @@ DRY_RUN=true (predefinito) = solo prova: legge Notion se può, NON scrive, e sal
 prova_taekwondo.csv e rapporto_taekwondo.txt.
 Altre variabili facoltative: DATA_INIZIO (AAAA-MM-GG), SOLO_GARA (pezzo dell'indirizzo della gara),
 DETTAGLI (true/false: pagine dei singoli incontri per le gare principali), TEMPO_MAX_MINUTI,
-PULIZIA (true/false: toglie i doppioni già scritti, vedi sopra).
+PULIZIA (true/false: toglie i doppioni già scritti, vedi sopra),
+VERIFICA (true/false, predefinito true: doppio controllo in Notion prima di ogni scrittura).
 
 Uso
 ---
@@ -108,6 +119,8 @@ DATABASE_ID = _trovato.group(0) if _trovato else _grezzo
 DRY_RUN = os.getenv("DRY_RUN", "true").strip().lower() != "false"
 # NOVITÀ 0.5: pulizia dei doppioni già scritti in Notion (solo se chiesta esplicitamente)
 PULIZIA = os.getenv("PULIZIA", "false").strip().lower() == "true"
+# NOVITÀ 0.6: doppio controllo in Notion prima di scrivere ogni incontro nuovo (acceso se non si dice il contrario)
+VERIFICA = os.getenv("VERIFICA", "true").strip().lower() != "false"
 
 INTESTAZIONI = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -575,6 +588,31 @@ def scelta(v):
     return {"select": {"name": str(v).replace(",", " ")[:100]} if v else None}
 
 
+def gia_in_notion(r):
+    """NOVITÀ 0.6 · Doppio controllo prima di scrivere: chiede a Notion se c'è già una riga con
+    stessa gara, categoria, turno, vincitore, sconfitto e punteggio.
+
+    Serve perché la lettura iniziale di tutte le righe (righe_notion) a volte torna incompleta:
+    senza questo controllo le righe "dimenticate" da Notion venivano scritte una seconda volta.
+    I valori sono trasformati come in crea_riga (es. le virgole tolte dal nome del torneo),
+    così il confronto avviene con quello che c'è davvero in Notion.
+    """
+    def uguale_select(colonna, valore):
+        return {"property": COLONNE[colonna], "select": {"equals": str(valore).replace(",", " ")[:100]}}
+
+    def uguale_testo(colonna, valore):
+        return {"property": COLONNE[colonna], "rich_text": {"equals": str(valore)[:2000]}}
+
+    corpo = {"page_size": 1, "filter": {"and": [
+        uguale_select("torneo", r["Torneo"]), uguale_select("categoria", r["Categoria"]),
+        uguale_select("turno", r["Turno"]),
+        uguale_testo("p1", r["Player 1"]), uguale_testo("p2", r["Player 2"]),
+        uguale_testo("score", r["Score"]),
+    ]}}
+    dati = notion("POST", f"/databases/{DATABASE_ID}/query", json=corpo)
+    return bool(dati.get("results"))
+
+
 def crea_riga(r):
     """Scrive una riga nuova nel database (non modifica e non cancella mai righe esistenti)."""
     props = {
@@ -653,6 +691,7 @@ def esegui():
     controlli, per_livello = [], defaultdict(lambda: [0, 0])
     scritte = errori = dettagli_letti = 0
     doppi_sito = doppi_notion = 0                       # NOVITÀ 0.5: contatori dei doppioni evitati
+    doppi_verifica = 0                                  # NOVITÀ 0.6: righe trovate al doppio controllo
     uid_sul_sito, slug_letti = set(), set()             # per la PULIZIA
     for g, liv in sorted(scelte, key=lambda x: (x[0]["inizio"], x[0]["slug"])):
         html = scarica(g["url"])
@@ -709,6 +748,12 @@ def esegui():
                 return chiudi(uscita, cat_scartate, anomali, controlli, per_livello, scritte,
                               errori + 1, dettagli_letti)
             try:
+                # NOVITÀ 0.6: doppio controllo, nel caso la lettura iniziale di Notion fosse incompleta
+                if VERIFICA and gia_in_notion(n):
+                    doppi_verifica += 1
+                    gia.add(n["ID univoco"])
+                    gia_chiavi.add(chiave_di(n))
+                    continue
                 crea_riga(n)
                 gia.add(n["ID univoco"])
                 gia_chiavi.add(chiave_di(n))
@@ -719,6 +764,9 @@ def esegui():
                 errori += 1
     log(f"\nDoppioni evitati (NOVITÀ 0.5): incontri elencati due volte nella pagina del sito {doppi_sito} · "
         f"incontri già in Notion con un altro codice {doppi_notion}")
+    if not DRY_RUN:
+        log(f"Righe trovate già in Notion al doppio controllo (NOVITÀ 0.6): {doppi_verifica}"
+            + ("" if VERIFICA else " (controllo spento: VERIFICA=false)"))
     if PULIZIA:
         _, _, err_pulizia = pulisci_doppioni(righe, uid_sul_sito, slug_letti)
         errori += err_pulizia
@@ -777,7 +825,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--da-file", help="pagina 'Match results' salvata da analizzare (collaudo senza rete)")
     args = ap.parse_args()
-    log(f"Agente Taekwondo 0.5 · {'SOLO PROVA (non scrive su Notion)' if DRY_RUN else 'SCRITTURA su Notion'}"
+    log(f"Agente Taekwondo 0.6 · {'SOLO PROVA (non scrive su Notion)' if DRY_RUN else 'SCRITTURA su Notion'}"
         f" · {datetime.now():%d/%m/%Y %H:%M}")
     if args.da_file:
         finta = {"slug": "file", "nome": "file", "fine": None, "url": "file"}
