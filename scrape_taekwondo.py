@@ -1,13 +1,22 @@
 #!/usr/bin/env python3
 """Agente Taekwondo – risultati World Taekwondo -> Notion (scheda 61)
 
-Versione 0.6.1 (16/12/2026)
+Versione 0.6.2 (16/12/2026)
 ---------------------------
 Legge dal sito ufficiale dei risultati di World Taekwondo
     https://results.worldtaekwondo.org/competitions
 (è il sito che la pagina "RECORD & STATS" di worldtaekwondo.org mostra dentro un riquadro)
 gli incontri delle gare SENIOR di combattimento dal 1/1/2025 e li scrive nel database Notion
 "🦵 Agente Taekwondo", UNA RIGA PER INCONTRO, con il vincitore sempre come Player 1.
+
+Novità della 0.6.2 (16/12/2026: righe nel cestino lette come se fossero vive)
+  - Il lancio della 0.6.1 ha letto 30.250 righe (più di quelle presenti), ha trovato «nuovi 0» per
+    la Wuxi Champions Series anche se ne mancavano alcune e ha tolto 10 righe invece di 9: la
+    ricerca di Notion restituisce anche righe appena mandate nel CESTINO (archived / in_trash).
+  - Correzioni: (1) le righe nel cestino si scartano sia nella lettura iniziale sia nel doppio
+    controllo (avviso nel rapporto); (2) prima di mandare una riga nel cestino la pulizia RICONTROLLA
+    una per una la riga da togliere e quella da tenere: procede solo se tutte e due sono vive
+    (nel rapporto: «saltate al ricontrollo»).
 
 Novità della 0.6.1 (16/12/2026: la pulizia ha tolto 4 righe che non erano doppie)
   - Causa trovata: Notion, leggendo a pagine di 100 righe SENZA un ordine fisso, a volte restituisce
@@ -499,6 +508,11 @@ def chiave_di(inc):
                             inc["Player 1"], inc["Player 2"], inc["Score"])
 
 
+def nel_cestino(pagina):
+    """NOVITÀ 0.6.2 · True se la pagina è nel cestino di Notion (la ricerca a volte la restituisce ancora)."""
+    return bool(pagina.get("archived") or pagina.get("in_trash"))
+
+
 def _testo_prop(pagina, nome):
     """Legge una proprietà di testo, titolo o select di una pagina Notion come testo semplice."""
     p = pagina["properties"].get(nome) or {}
@@ -516,7 +530,7 @@ def righe_notion():
     """
     righe = []
     viste = set()            # NOVITÀ 0.6.1: id delle pagine Notion già lette (Notion può ripeterle)
-    ripetute = 0
+    ripetute = cestino = 0
     for categoria in sorted(CATEGORIE_SENIOR):
         n, cursore = 0, None
         while True:
@@ -533,6 +547,9 @@ def righe_notion():
                     ripetute += 1
                     continue
                 viste.add(pagina["id"])
+                if nel_cestino(pagina):         # NOVITÀ 0.6.2: riga nel cestino, non conta
+                    cestino += 1
+                    continue
                 uid = _testo_prop(pagina, COLONNE["uid"])
                 if uid:
                     righe.append({
@@ -553,6 +570,8 @@ def righe_notion():
             sys.exit(f"ERRORE: {categoria}: {n} righe, è il limite di Notion. Va divisa ancora la lettura.")
     if ripetute:
         log(f"ATTENZIONE: Notion ha restituito {ripetute} righe due volte durante la lettura (scartate).")
+    if cestino:
+        log(f"ATTENZIONE: Notion ha restituito {cestino} righe che sono nel cestino (scartate).")
     return righe
 
 
@@ -592,8 +611,16 @@ def pulisci_doppioni(righe, uid_sul_sito, slug_letti):
     tolte = errori = 0
     if DRY_RUN:
         return len(da_togliere), 0, 0
-    for x, _ in da_togliere:
+    saltate = 0
+    for x, tieni in da_togliere:
         try:
+            # NOVITÀ 0.6.2: ricontrollo una per una, direttamente sulla pagina, prima di toccare qualcosa:
+            # si toglie solo se la riga da togliere E quella da tenere sono vive e sono due righe diverse.
+            if x["pagina"] == tieni["pagina"] or \
+               nel_cestino(notion("GET", f"/pages/{x['pagina']}")) or \
+               nel_cestino(notion("GET", f"/pages/{tieni['pagina']}")):
+                saltate += 1
+                continue
             # "archived": true = la pagina va nel cestino di Notion (si recupera per 30 giorni)
             notion("PATCH", f"/pages/{x['pagina']}", json={"archived": True})
             tolte += 1
@@ -601,7 +628,8 @@ def pulisci_doppioni(righe, uid_sul_sito, slug_letti):
         except RuntimeError as e:
             log(f"      Errore nel togliere {x['uid']}: {e}")
             errori += 1
-    log(f"PULIZIA · righe spostate nel cestino di Notion: {tolte} · errori: {errori}")
+    log(f"PULIZIA · righe spostate nel cestino di Notion: {tolte} · saltate al ricontrollo: {saltate} · "
+        f"errori: {errori}")
     return len(da_togliere), tolte, errori
 
 
@@ -634,8 +662,10 @@ def gia_in_notion(r):
         uguale_testo("p1", r["Player 1"]), uguale_testo("p2", r["Player 2"]),
         uguale_testo("score", r["Score"]),
     ]}}
+    corpo["page_size"] = 10
     dati = notion("POST", f"/databases/{DATABASE_ID}/query", json=corpo)
-    return bool(dati.get("results"))
+    # NOVITÀ 0.6.2: contano solo le righe vive (non quelle nel cestino)
+    return any(not nel_cestino(p) for p in dati.get("results", []))
 
 
 def crea_riga(r):
@@ -850,7 +880,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--da-file", help="pagina 'Match results' salvata da analizzare (collaudo senza rete)")
     args = ap.parse_args()
-    log(f"Agente Taekwondo 0.6.1 · {'SOLO PROVA (non scrive su Notion)' if DRY_RUN else 'SCRITTURA su Notion'}"
+    log(f"Agente Taekwondo 0.6.2 · {'SOLO PROVA (non scrive su Notion)' if DRY_RUN else 'SCRITTURA su Notion'}"
         f" · {datetime.now():%d/%m/%Y %H:%M}")
     if args.da_file:
         finta = {"slug": "file", "nome": "file", "fine": None, "url": "file"}
