@@ -1,13 +1,23 @@
 #!/usr/bin/env python3
 """Agente Taekwondo – risultati World Taekwondo -> Notion (scheda 61)
 
-Versione 0.6 (16/12/2026)
--------------------------
+Versione 0.6.1 (16/12/2026)
+---------------------------
 Legge dal sito ufficiale dei risultati di World Taekwondo
     https://results.worldtaekwondo.org/competitions
 (è il sito che la pagina "RECORD & STATS" di worldtaekwondo.org mostra dentro un riquadro)
 gli incontri delle gare SENIOR di combattimento dal 1/1/2025 e li scrive nel database Notion
 "🦵 Agente Taekwondo", UNA RIGA PER INCONTRO, con il vincitore sempre come Player 1.
+
+Novità della 0.6.1 (16/12/2026: la pulizia ha tolto 4 righe che non erano doppie)
+  - Causa trovata: Notion, leggendo a pagine di 100 righe SENZA un ordine fisso, a volte restituisce
+    la STESSA riga due volte e ne salta altre. Ecco perché la lettura sembrava "incompleta" e perché
+    la pulizia del 16/12 ha visto come doppia una riga che era unica: ha tenuto la riga e ha mandato
+    nel cestino... la stessa riga (4 incontri della Wuxi Champions Series spariti).
+  - Correzioni: (1) la lettura chiede a Notion un ORDINE FISSO (per «ID univoco»), così le pagine
+    non si mescolano; (2) una riga già vista (stesso id di pagina) si scarta e si conta nel rapporto;
+    (3) la pulizia non tocca mai la riga che decide di tenere e, se in un gruppo resta una sola riga
+    vera, non fa nulla.
 
 Novità della 0.6 (16/12/2026: righe doppie con lo stesso «ID univoco»)
   - A inizio lancio l'agente legge da Notion tutte le righe già scritte; ogni tanto Notion ne
@@ -505,15 +515,24 @@ def righe_notion():
     1.500 righe). Se una arrivasse al limite, lo script si ferma invece di creare doppioni.
     """
     righe = []
+    viste = set()            # NOVITÀ 0.6.1: id delle pagine Notion già lette (Notion può ripeterle)
+    ripetute = 0
     for categoria in sorted(CATEGORIE_SENIOR):
         n, cursore = 0, None
         while True:
             corpo = {"page_size": 100,
-                     "filter": {"property": COLONNE["categoria"], "select": {"equals": categoria}}}
+                     "filter": {"property": COLONNE["categoria"], "select": {"equals": categoria}},
+                     # NOVITÀ 0.6.1: ordine fisso. Senza un ordine, tra una pagina di 100 righe e la
+                     # successiva Notion può rimescolare: alcune righe arrivano due volte, altre mai.
+                     "sorts": [{"property": COLONNE["uid"], "direction": "ascending"}]}
             if cursore:
                 corpo["start_cursor"] = cursore
             dati = notion("POST", f"/databases/{DATABASE_ID}/query", json=corpo)
             for pagina in dati["results"]:
+                if pagina["id"] in viste:       # NOVITÀ 0.6.1: la stessa riga restituita due volte
+                    ripetute += 1
+                    continue
+                viste.add(pagina["id"])
                 uid = _testo_prop(pagina, COLONNE["uid"])
                 if uid:
                     righe.append({
@@ -532,6 +551,8 @@ def righe_notion():
             cursore = dati["next_cursor"]
         if n >= LIMITE_NOTION:
             sys.exit(f"ERRORE: {categoria}: {n} righe, è il limite di Notion. Va divisa ancora la lettura.")
+    if ripetute:
+        log(f"ATTENZIONE: Notion ha restituito {ripetute} righe due volte durante la lettura (scartate).")
     return righe
 
 
@@ -549,11 +570,15 @@ def pulisci_doppioni(righe, uid_sul_sito, slug_letti):
             gruppi[r_["chiave"]].append(r_)
     da_togliere = []
     for lista in gruppi.values():
-        if len(lista) < 2:
+        # NOVITÀ 0.6.1: una pagina Notion conta una volta sola, anche se la lettura l'avesse ripetuta
+        uniche = list({x["pagina"]: x for x in lista}.values())
+        if len(uniche) < 2:
             continue
         # ordine: prima le righe ancora sul sito, poi la più vecchia -> la prima si tiene
-        lista.sort(key=lambda x: (x["uid"] not in uid_sul_sito, x["creata"]))
-        da_togliere.extend((x, lista[0]) for x in lista[1:])
+        uniche.sort(key=lambda x: (x["uid"] not in uid_sul_sito, x["creata"], x["pagina"]))
+        tieni = uniche[0]
+        # sicurezza: la riga che si tiene non va MAI nel cestino
+        da_togliere.extend((x, tieni) for x in uniche[1:] if x["pagina"] != tieni["pagina"])
     with open(CARTELLA / "pulizia_taekwondo.csv", "w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f, delimiter=";")
         w.writerow(["Riga da togliere", "ID univoco da togliere", "Creata il", "ID univoco che resta", "Incontro"])
@@ -825,7 +850,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--da-file", help="pagina 'Match results' salvata da analizzare (collaudo senza rete)")
     args = ap.parse_args()
-    log(f"Agente Taekwondo 0.6 · {'SOLO PROVA (non scrive su Notion)' if DRY_RUN else 'SCRITTURA su Notion'}"
+    log(f"Agente Taekwondo 0.6.1 · {'SOLO PROVA (non scrive su Notion)' if DRY_RUN else 'SCRITTURA su Notion'}"
         f" · {datetime.now():%d/%m/%Y %H:%M}")
     if args.da_file:
         finta = {"slug": "file", "nome": "file", "fine": None, "url": "file"}
