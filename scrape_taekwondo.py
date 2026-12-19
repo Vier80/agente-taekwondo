@@ -1,13 +1,22 @@
 #!/usr/bin/env python3
 """Agente Taekwondo – risultati World Taekwondo -> Notion (scheda 61)
 
-Versione 0.6.2 (16/12/2026)
+Versione 0.6.3 (19/12/2026)
 ---------------------------
 Legge dal sito ufficiale dei risultati di World Taekwondo
     https://results.worldtaekwondo.org/competitions
 (è il sito che la pagina "RECORD & STATS" di worldtaekwondo.org mostra dentro un riquadro)
 gli incontri delle gare SENIOR di combattimento dal 1/1/2025 e li scrive nel database Notion
 "🦵 Agente Taekwondo", UNA RIGA PER INCONTRO, con il vincitore sempre come Player 1.
+
+Novità della 0.6.3 (19/12/2026: gara nuova non scritta, «select option not found»)
+  - Il 19/12/2026 i 234 incontri della gara nuova «Africa Open Solidarity 2026» sono stati rifiutati
+    da Notion: l'opzione del select «Torneo» non esisteva e Notion non l'ha creata da solo (fino al
+    13/12 lo faceva).
+  - Correzione: prima di scrivere gli incontri di una gara, l'agente controlla se il suo nome è tra
+    le opzioni di «Torneo»; se manca, la AGGIUNGE lui (rimandando a Notion tutte le opzioni già
+    esistenti più quella nuova, così nessuna opzione va persa) e controlla che sia comparsa.
+    Se Notion rifiuta, la gara si salta con un messaggio chiaro (invece di 234 errori uguali).
 
 Novità della 0.6.2 (16/12/2026: righe nel cestino lette come se fossero vive)
   - Il lancio della 0.6.1 ha letto 30.250 righe (più di quelle presenti), ha trovato «nuovi 0» per
@@ -491,6 +500,43 @@ def controlla_colonne():
                  + ". Colonne presenti: " + ", ".join(props))
 
 
+def nome_select(valore):
+    """Il nome come finisce davvero in un select di Notion (stesse regole di scelta())."""
+    return str(valore).replace(",", " ")[:100]
+
+
+def assicura_opzione_torneo(nome_gara):
+    """NOVITÀ 0.6.3 · Si assicura che il nome della gara sia un'opzione del select «Torneo».
+
+    Notion non sempre crea da solo le opzioni nuove (19/12/2026: «select option not found»).
+    Se manca, la aggiunge mandando TUTTE le opzioni già presenti (con il loro id e colore) più
+    quella nuova: così nessuna opzione esistente viene toccata. Poi rilegge e controlla.
+    Restituisce True se l'opzione c'è (o è stata aggiunta), False se Notion la rifiuta.
+    """
+    nome = nome_select(nome_gara)
+    colonna = COLONNE["torneo"]
+    prop = notion("GET", f"/databases/{DATABASE_ID}")["properties"][colonna]
+    opzioni = prop["select"]["options"]
+    if any(o["name"] == nome for o in opzioni):
+        return True
+    nuove = [{"id": o["id"], "name": o["name"], "color": o.get("color", "default")} for o in opzioni]
+    nuove.append({"name": nome})
+    try:
+        notion("PATCH", f"/databases/{DATABASE_ID}",
+               json={"properties": {colonna: {"select": {"options": nuove}}}})
+    except RuntimeError as e:
+        log(f"      ERRORE: non riesco ad aggiungere «{nome}» alle opzioni di «{colonna}»: {e}")
+        return False
+    # controllo: l'opzione nuova c'è e quelle vecchie ci sono ancora tutte
+    dopo = notion("GET", f"/databases/{DATABASE_ID}")["properties"][colonna]["select"]["options"]
+    nomi_dopo = {o["name"] for o in dopo}
+    if nome not in nomi_dopo or not {o["name"] for o in opzioni} <= nomi_dopo:
+        log(f"      ERRORE: dopo l'aggiunta le opzioni di «{colonna}» non tornano: gara saltata.")
+        return False
+    log(f"      Aggiunta l'opzione «{nome}» al select «{colonna}» ({len(opzioni)} → {len(dopo)} opzioni)")
+    return True
+
+
 LIMITE_NOTION = 10000   # una ricerca dell'API Notion restituisce al massimo 10.000 righe (regola 11 del README)
 
 
@@ -797,6 +843,11 @@ def esegui():
 
         if DRY_RUN:
             continue
+        # NOVITÀ 0.6.3: il nome della gara deve esistere tra le opzioni di «Torneo»
+        if nuovi and not assicura_opzione_torneo(g["nome"]):
+            log(f"      Gara saltata (opzione «Torneo» mancante): {len(nuovi)} incontri non scritti.")
+            errori += 1
+            continue
         for n in nuovi:
             if minuti() > TEMPO_MAX_MINUTI:
                 log(f"ATTENZIONE: fermo dopo {TEMPO_MAX_MINUTI:.0f} minuti; il prossimo lancio riprende da qui.")
@@ -880,7 +931,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--da-file", help="pagina 'Match results' salvata da analizzare (collaudo senza rete)")
     args = ap.parse_args()
-    log(f"Agente Taekwondo 0.6.2 · {'SOLO PROVA (non scrive su Notion)' if DRY_RUN else 'SCRITTURA su Notion'}"
+    log(f"Agente Taekwondo 0.6.3 · {'SOLO PROVA (non scrive su Notion)' if DRY_RUN else 'SCRITTURA su Notion'}"
         f" · {datetime.now():%d/%m/%Y %H:%M}")
     if args.da_file:
         finta = {"slug": "file", "nome": "file", "fine": None, "url": "file"}
